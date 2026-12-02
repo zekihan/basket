@@ -120,6 +120,57 @@ test("reapplies edits queued during a reconnect refresh before sending them in o
   assert.deepEqual(tab.store.getState().snapshot, committed);
 });
 
+for (const [description, failedWrites] of [
+  ["sends an operation kept in memory before the next persisted operation", 1],
+  ["sends two operations in order when both persist", 0],
+  ["sends an operation kept in memory before the next memory-only operation", 2],
+] as const) {
+  test(description, { timeout: 5000 }, async t => {
+    const tab = offlineTab();
+    await tab.store.startup();
+    const transaction = IDBDatabase.prototype.transaction;
+    let failuresRemaining: number = failedWrites;
+    t.mock.method(IDBDatabase.prototype, "transaction", function (this: IDBDatabase, ...args: Parameters<IDBDatabase["transaction"]>) {
+      const tx = transaction.apply(this, args);
+      if (args[1] === "readwrite" && failuresRemaining > 0) {
+        failuresRemaining--;
+        queueMicrotask(() => tx.abort());
+      }
+      return tx;
+    });
+    const edit: Op = { op_id: second.op_id, type: "update_item", id: first.id, fields: { title: "dark roast" } };
+    const sent: Op[] = [];
+    let snapshot = emptySnapshot();
+    t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+      assert.equal(url, "/api/ops");
+      const { ops } = JSON.parse(options.body as string) as { ops: Op[] };
+      sent.push(...ops);
+      const results = ops.map(op => {
+        const ok = op.type !== "update_item" || snapshot.items.some(item => item.id === op.id);
+        if (ok) snapshot = applyOp(snapshot, op);
+        return { op_id: op.op_id, ok };
+      });
+      return Response.json({ snapshot, results });
+    });
+
+    await Promise.all([tab.store.enqueue(first), tab.store.enqueue(edit)]);
+    assert.equal(failuresRemaining, 0);
+    assert.deepEqual(tab.store.getState().queue, [first, edit]);
+    assert.equal(tab.store.getState().snapshot?.items[0]?.title, "dark roast");
+
+    const db = await openBasketDB();
+    const persisted = await readLocal(db);
+    db.close();
+    assert.deepEqual(persisted.queue, failedWrites === 2 ? [] : [first, edit]);
+
+    await tab.reconnect();
+
+    assert.deepEqual(sent, [first, edit]);
+    assert.deepEqual(tab.store.getState().queue, []);
+    assert.equal(tab.store.getState().snapshot?.items[0]?.title, "dark roast");
+  });
+}
+
 test("keeps a newer operation response when another tab sends during a reconnect refresh", { timeout: 5000 }, async t => {
   const refreshing = offlineTab();
   const editing = offlineTab();

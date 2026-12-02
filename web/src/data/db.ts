@@ -1,5 +1,5 @@
 import { openDB } from "idb";
-import type { DBSchema, IDBPDatabase } from "idb";
+import type { DBSchema, IDBPDatabase, IDBPTransaction } from "idb";
 import type { Op, Snapshot } from "../types.ts";
 import { emptySnapshot, rebaseSnapshot } from "./logic.ts";
 
@@ -19,7 +19,7 @@ export interface LocalState {
 }
 
 export type LocalChange =
-  | { op: Op }
+  | { op: Op; precedingOps?: readonly Op[] }
   | { snapshot: Snapshot; acked?: string[]; hasVolatileAck?: boolean; expectedOperationRevision?: number };
 
 const NAME = "basket";
@@ -51,8 +51,25 @@ export function writeLocal(db: BasketDB, change: LocalChange, expectedGeneration
 }
 
 async function transactLocal(db: BasketDB, change?: LocalChange, expectedGeneration?: number): Promise<LocalState> {
-  const write = change ? db.transaction(STORES, "readwrite") : null;
-  const tx = write ?? db.transaction(STORES, "readonly");
+  const tx = change ? db.transaction(STORES, "readwrite") : db.transaction(STORES, "readonly");
+  try {
+    const [local] = await Promise.all([updateTransaction(tx, change, expectedGeneration), tx.done]);
+    return local;
+  } catch (error) {
+    try {
+      tx.abort();
+    } catch {
+      // The transaction may already have aborted.
+    }
+    throw error;
+  }
+}
+
+async function updateTransaction(
+  tx: IDBPTransaction<BasketDBSchema, typeof STORES, "readonly"> | IDBPTransaction<BasketDBSchema, typeof STORES, "readwrite">,
+  change?: LocalChange,
+  expectedGeneration?: number,
+): Promise<LocalState> {
   const [meta, cached, entries] = await Promise.all([
     tx.objectStore("meta").get(KEY),
     tx.objectStore("snapshot").get(KEY),
@@ -66,18 +83,23 @@ async function transactLocal(db: BasketDB, change?: LocalChange, expectedGenerat
 
   // The cached snapshot already includes the queue. Append to that projection,
   // or replace it with a server snapshot projected through the remaining queue.
-  if (write && change && (expectedGeneration === undefined || expectedGeneration === generation)) {
-    const queueStore = write.objectStore("queue");
-    const snapshotStore = write.objectStore("snapshot");
+  if (tx.mode === "readwrite" && change && (expectedGeneration === undefined || expectedGeneration === generation)) {
+    const queueStore = tx.objectStore("queue");
+    const snapshotStore = tx.objectStore("snapshot");
     if ("op" in change) {
-      const op = change.op;
-      if (!queue.some(queued => queued.op_id === op.op_id)) {
-        snapshot = rebaseSnapshot(snapshot ?? emptySnapshot(), [op]);
-        await Promise.all([
-          queueStore.add({ op, seq: (entries.at(-1)?.seq ?? 0) + 1 }),
-          snapshotStore.put(snapshot, KEY),
-        ]);
+      const queuedIds = new Set(queue.map(op => op.op_id));
+      const additions: Op[] = [];
+      let seq = entries.at(-1)?.seq ?? 0;
+      for (const op of [...(change.precedingOps ?? []), change.op]) {
+        if (queuedIds.has(op.op_id)) continue;
+        await queueStore.add({ op, seq: ++seq });
+        queuedIds.add(op.op_id);
+        additions.push(op);
         queue.push(op);
+      }
+      if (additions.length > 0) {
+        snapshot = rebaseSnapshot(snapshot ?? emptySnapshot(), additions);
+        await snapshotStore.put(snapshot, KEY);
       }
     } else {
       const acked = new Set(change.acked);
@@ -92,7 +114,7 @@ async function transactLocal(db: BasketDB, change?: LocalChange, expectedGenerat
         snapshot = rebaseSnapshot(change.snapshot, queue);
         if (change.acked) {
           operationRevision += 1;
-          await write.objectStore("meta").put({ generation, operationRevision }, KEY);
+          await tx.objectStore("meta").put({ generation, operationRevision }, KEY);
         }
         await Promise.all([
           ...acknowledged.map(op => queueStore.delete(op.op_id)),
@@ -101,7 +123,6 @@ async function transactLocal(db: BasketDB, change?: LocalChange, expectedGenerat
       }
     }
   }
-  await tx.done;
   return { snapshot, queue, generation, operationRevision };
 }
 

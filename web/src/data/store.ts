@@ -33,6 +33,7 @@ export class Store {
   private lastToastId = 0;
   private generation: number | undefined;
   private volatileQueue: Op[] = [];
+  private localUpdate = Promise.resolve<LocalState | undefined>(undefined);
 
   constructor() {
     this.state = {
@@ -71,7 +72,23 @@ export class Store {
     return this.dbPromise;
   }
 
-  private async updateLocal(change?: LocalChange): Promise<LocalState | undefined> {
+  private updateLocal(change?: LocalChange): Promise<LocalState | undefined> {
+    const update = () => this.applyLocal(change);
+    this.localUpdate = this.localUpdate.then(update, update);
+    return this.localUpdate;
+  }
+
+  private async applyLocal(change?: LocalChange): Promise<LocalState | undefined> {
+    if (this.state.signedOut) return;
+    if (change && "op" in change) {
+      // Retry older memory-only edits in the same transaction as the new edit.
+      change = { ...change, precedingOps: this.volatileQueue };
+    } else if (change?.acked) {
+      const acked = change.acked;
+      const hasVolatileAck = this.volatileQueue.some(op => acked.includes(op.op_id));
+      this.volatileQueue = filterAckedOps(this.volatileQueue, acked);
+      change = { ...change, hasVolatileAck };
+    }
     const generation = this.generation;
     const local = await this.db()
       .then(db => change ? writeLocal(db, change, generation) : readLocal(db))
@@ -166,9 +183,7 @@ export class Store {
       if (this.state.signedOut) return;
       const acked = response.results.map(result => result.op_id);
       if (filterAckedOps(batch, acked).length === batch.length) throw new Error("No operations acknowledged");
-      const hasVolatileAck = this.volatileQueue.some(op => acked.includes(op.op_id));
-      this.volatileQueue = filterAckedOps(this.volatileQueue, acked);
-      await this.updateLocal({ snapshot: response.snapshot, acked, hasVolatileAck });
+      await this.updateLocal({ snapshot: response.snapshot, acked });
       if (this.state.signedOut) return;
       for (const result of response.results) {
         if (!result.ok && result.error) this.pushToast(result.error.message);
