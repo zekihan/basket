@@ -54,7 +54,9 @@ export async function getMe(signal?: AbortSignal): Promise<Me> {
 }
 
 export async function postLogout(): Promise<void> {
-  await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+  const response = await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+  // A 401 means the session is already gone.
+  if (!response.ok && response.status !== 401) throw new ApiError(response.status, `logout failed: ${response.status}`);
 }
 
 export async function downloadExport(): Promise<void> {

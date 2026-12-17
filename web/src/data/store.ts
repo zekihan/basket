@@ -1,5 +1,5 @@
 import { ApiError, downloadExport, getSnapshot, getSimilar, postLogout, postOps } from "./api.ts";
-import { clearLocal, openBasketDB, readLocal, writeLocal } from "./db.ts";
+import { clearLocal, finishPendingLogout, openBasketDB, readLocal, readPendingLogout, writeLocal } from "./db.ts";
 import { batchOps, emptySnapshot, filterAckedOps, rebaseSnapshot, ulid } from "./logic.ts";
 import type { BasketDB, LocalChange, LocalState } from "./db.ts";
 import type { Item, Op, Snapshot } from "../types.ts";
@@ -14,6 +14,7 @@ export interface StoreState {
   queue: Op[];
   online: boolean;
   signedOut: boolean;
+  logoutPending: boolean;
   sending: boolean;
   toasts: Toast[];
   lastMutationAt: number | null;
@@ -30,6 +31,9 @@ export class Store {
   private sendRequested: boolean | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = 1000;
+  private logoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private logoutBackoffMs = 1000;
+  private loggingOut: Promise<void> | null = null;
   private lastToastId = 0;
   private generation: number | undefined;
   private volatileQueue: Op[] = [];
@@ -41,6 +45,7 @@ export class Store {
       queue: [],
       online: typeof navigator === "undefined" ? true : navigator.onLine,
       signedOut: false,
+      logoutPending: false,
       sending: false,
       toasts: [],
       lastMutationAt: null,
@@ -50,7 +55,9 @@ export class Store {
       window.addEventListener("online", () => this.handleOnline());
       window.addEventListener("offline", () => this.handleOffline());
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") void this.sendQueue();
+        if (document.visibilityState !== "visible") return;
+        if (this.state.logoutPending) void this.finishLogout();
+        else void this.sendQueue();
       });
     }
   }
@@ -127,6 +134,8 @@ export class Store {
   }
 
   async startup(): Promise<void> {
+    // An unfinished sign-out wins over everything else: no snapshot is read or fetched.
+    if (await this.resumeLogout()) return;
     await this.updateLocal();
     if (!this.state.online) return;
     if (this.state.queue.length > 0) {
@@ -138,6 +147,11 @@ export class Store {
 
   private handleOnline(): void {
     this.setState({ online: true });
+    if (this.state.logoutPending) {
+      this.logoutBackoffMs = 1000;
+      void this.finishLogout();
+      return;
+    }
     this.backoffMs = 1000;
     void this.sendQueue(true);
   }
@@ -241,18 +255,56 @@ export class Store {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.volatileQueue = [];
-    this.setState({ signedOut: true, snapshot: null, queue: [], toasts: [], retryIn: null });
+    this.setState({ signedOut: true, logoutPending: true, snapshot: null, queue: [], toasts: [], retryIn: null });
+    try {
+      // Purge and mark the sign-out unfinished in one transaction, so a reload
+      // never sees the session as ended while the server cookie is still valid.
+      const db = await this.db();
+      await clearLocal(db, { pendingLogout: true });
+    } catch {
+      // Without IndexedDB the marker only lives in this tab.
+    }
+    await this.finishLogout();
+  }
+
+  /** Retries an unfinished sign-out. Resolves once the server has ended the session. */
+  finishLogout(): Promise<void> {
+    if (!this.state.logoutPending) return Promise.resolve();
+    this.loggingOut ??= this.attemptLogout().finally(() => {
+      this.loggingOut = null;
+    });
+    return this.loggingOut;
+  }
+
+  private async resumeLogout(): Promise<boolean> {
+    const pending = await this.db().then(readPendingLogout, () => false);
+    if (!pending && !this.state.logoutPending) return false;
+    this.setState({ signedOut: true, logoutPending: true, snapshot: null, queue: [], retryIn: null });
+    if (this.state.online) await this.finishLogout();
+    return true;
+  }
+
+  private async attemptLogout(): Promise<void> {
+    if (this.logoutTimer) clearTimeout(this.logoutTimer);
+    this.logoutTimer = null;
     try {
       await postLogout();
     } catch {
-      // ignore
+      const delay = this.logoutBackoffMs;
+      this.logoutBackoffMs = Math.min(this.logoutBackoffMs * 2, 30000);
+      this.logoutTimer = setTimeout(() => {
+        this.logoutTimer = null;
+        void this.finishLogout();
+      }, delay);
+      return;
     }
+    this.logoutBackoffMs = 1000;
     try {
-      const db = await this.db();
-      await clearLocal(db);
+      await finishPendingLogout(await this.db());
     } catch {
-      // ignore
+      // The session has ended; a stale marker only repeats an idempotent logout.
     }
+    this.setState({ logoutPending: false });
   }
 
   async exportJSON(): Promise<void> {

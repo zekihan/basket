@@ -4,7 +4,7 @@ import type { Op, Snapshot } from "../types.ts";
 import { emptySnapshot, rebaseSnapshot } from "./logic.ts";
 
 export interface BasketDBSchema extends DBSchema {
-  meta: { key: string; value: { generation?: number; operationRevision?: number } };
+  meta: { key: string; value: { generation?: number; operationRevision?: number; pendingLogout?: boolean } };
   snapshot: { key: string; value: Snapshot };
   queue: { key: string; value: { op: Op; seq: number } };
 }
@@ -114,7 +114,7 @@ async function updateTransaction(
         snapshot = rebaseSnapshot(change.snapshot, queue);
         if (change.acked) {
           operationRevision += 1;
-          await tx.objectStore("meta").put({ generation, operationRevision }, KEY);
+          await tx.objectStore("meta").put({ ...meta, generation, operationRevision }, KEY);
         }
         await Promise.all([
           ...acknowledged.map(op => queueStore.delete(op.op_id)),
@@ -126,15 +126,30 @@ async function updateTransaction(
   return { snapshot, queue, generation, operationRevision };
 }
 
-export async function clearLocal(db: BasketDB): Promise<void> {
+export async function clearLocal(db: BasketDB, options: { pendingLogout?: boolean } = {}): Promise<void> {
   const tx = db.transaction(STORES, "readwrite");
   const meta = tx.objectStore("meta");
   const previous = await meta.get(KEY);
   await Promise.all([
     // Reject writes from tabs that still hold state from before sign-out.
-    meta.put({ generation: (previous?.generation ?? 0) + 1 }, KEY),
+    // The marker is written with the purge, so a reload cannot see one without the other.
+    meta.put({ generation: (previous?.generation ?? 0) + 1, ...(options.pendingLogout ? { pendingLogout: true } : {}) }, KEY),
     tx.objectStore("snapshot").clear(),
     tx.objectStore("queue").clear(),
   ]);
+  await tx.done;
+}
+
+export async function readPendingLogout(db: BasketDB): Promise<boolean> {
+  return (await db.get("meta", KEY))?.pendingLogout === true;
+}
+
+export async function finishPendingLogout(db: BasketDB): Promise<void> {
+  const tx = db.transaction("meta", "readwrite");
+  const meta = await tx.store.get(KEY);
+  if (meta?.pendingLogout) {
+    const { pendingLogout: _, ...rest } = meta;
+    await tx.store.put(rest, KEY);
+  }
   await tx.done;
 }

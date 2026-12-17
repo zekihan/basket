@@ -185,6 +185,13 @@ Single owner. OIDC authorization code with PKCE `S256` against Authelia; only
 in SQLite behind an opaque `HttpOnly`, `Secure`, `SameSite=Lax` cookie, as in
 family-tab.
 
+Sign-out purges the local snapshot and queue and records a pending sign-out
+marker in the same IndexedDB transaction, then calls `POST /auth/logout`. A
+non-2xx response or a network error leaves the marker in place: the app stays
+signed out and says sign-out is not finished, and a reload or reconnect retries
+the logout before any snapshot is fetched. Only a successful logout clears the
+marker and offers sign-in again.
+
 ### Offline
 
 The service worker caches the app shell only. The client keeps the last item

@@ -40,6 +40,23 @@ export default function App(): React.JSX.Element {
     };
   }, [state.lastMutationAt]);
 
+  if (state.signedOut && state.logoutPending) {
+    return (
+      <div className="gate">
+        <div className="card gate-card">
+          <h1>Basket</h1>
+          <p data-testid="logout-pending" role="status">
+            Sign-out is not finished. Your session is still active on the server until it reaches us
+            {state.online ? "." : ", which happens when you are back online."}
+          </p>
+          <button type="button" className="button primary" data-testid="retry-logout" onClick={() => void store.finishLogout()}>
+            Retry sign-out
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (state.signedOut) {
     return (
       <div className="gate">
