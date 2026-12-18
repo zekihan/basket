@@ -1,8 +1,6 @@
 name: E2E Nightly
 
 on:
-  push:
-    branches: [ops-718-nightly-e2e]
   workflow_dispatch:
   schedule:
     - cron: '17 2 * * *'
