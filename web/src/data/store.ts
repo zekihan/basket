@@ -236,7 +236,7 @@ export class Store {
     const withId: Op = { ...op, op_id: op.op_id ?? ulid() } as Op;
     await this.updateLocal({ op: withId });
     if (this.state.signedOut) return;
-    this.setState({ lastMutationAt: Date.now() });
+    this.setState({ lastMutationAt: withId.type === "set_time_zone" ? null : Date.now() });
     void this.sendQueue();
   }
 

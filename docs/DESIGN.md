@@ -169,7 +169,8 @@ with the same version check.
 - **Bought** view: bought items (non-recurring ones for 30 days, then they
   move to archived) and an Archived filter.
 - **Settings**: sign out, export JSON, time zone. The time zone is stored on
-  the server (`set_time_zone` op) and is not part of undo.
+  the server (`set_time_zone` op) and is not part of undo; changing it never
+  offers Undo and dismisses any Undo prompt already showing.
 
 ## 7. Platform
 
