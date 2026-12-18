@@ -29,7 +29,11 @@ export default function App(): React.JSX.Element {
   const lastMutation = useRef<number | null>(null);
 
   useEffect(() => {
-    if (state.lastMutationAt !== null && state.lastMutationAt !== lastMutation.current) {
+    if (state.lastMutationAt === null) {
+      lastMutation.current = null;
+      if (undoTimer.current) clearTimeout(undoTimer.current);
+      setShowUndo(false);
+    } else if (state.lastMutationAt !== lastMutation.current) {
       lastMutation.current = state.lastMutationAt;
       setShowUndo(true);
       if (undoTimer.current) clearTimeout(undoTimer.current);
