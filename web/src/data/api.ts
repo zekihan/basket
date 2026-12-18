@@ -54,9 +54,9 @@ export async function getMe(signal?: AbortSignal): Promise<Me> {
 }
 
 export async function postLogout(): Promise<void> {
-  const response = await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
-  // A 401 means the session is already gone.
-  if (!response.ok && response.status !== 401) throw new ApiError(response.status, `logout failed: ${response.status}`);
+  // Only the endpoint's own 204 confirms the session ended; a proxy answer or redirect does not.
+  const response = await fetch("/auth/logout", { method: "POST", credentials: "same-origin", redirect: "error" });
+  if (response.status !== 204) throw new ApiError(response.status, `logout failed: ${response.status}`);
 }
 
 export async function downloadExport(): Promise<void> {

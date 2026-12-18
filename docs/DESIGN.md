@@ -186,11 +186,15 @@ in SQLite behind an opaque `HttpOnly`, `Secure`, `SameSite=Lax` cookie, as in
 family-tab.
 
 Sign-out purges the local snapshot and queue and records a pending sign-out
-marker in the same IndexedDB transaction, then calls `POST /auth/logout`. A
-non-2xx response or a network error leaves the marker in place: the app stays
-signed out and says sign-out is not finished, and a reload or reconnect retries
-the logout before any snapshot is fetched. Only a successful logout clears the
-marker and offers sign-in again.
+marker in the same IndexedDB transaction, then calls `POST /auth/logout`. Only
+a 204 from that endpoint confirms it; any other answer, a redirect or a network
+error leaves the marker in place. Every local read checks the marker with the
+snapshot, so a startup, a reconnect or another open tab finds a pending
+sign-out before anything is shown or fetched. The app then stays signed out,
+says sign-out is not finished, and retries (one tab at a time) on reconnect
+and from a button. Sign-in is offered again only once the server has confirmed
+and the marker is confirmed removed. If the marker cannot be read, private
+sync stays blocked and the app offers a retry.
 
 ### Offline
 

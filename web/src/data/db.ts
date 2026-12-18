@@ -16,6 +16,8 @@ export interface LocalState {
   queue: Op[];
   generation: number;
   operationRevision: number;
+  // Present only while a sign-out is unfinished. Nothing is stored or returned then.
+  pendingLogout?: true;
 }
 
 export type LocalChange =
@@ -83,6 +85,8 @@ async function updateTransaction(
 
   // The cached snapshot already includes the queue. Append to that projection,
   // or replace it with a server snapshot projected through the remaining queue.
+  if (meta?.pendingLogout) return { snapshot: null, queue: [], generation, operationRevision, pendingLogout: true };
+
   if (tx.mode === "readwrite" && change && (expectedGeneration === undefined || expectedGeneration === generation)) {
     const queueStore = tx.objectStore("queue");
     const snapshotStore = tx.objectStore("snapshot");

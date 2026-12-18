@@ -57,6 +57,22 @@ export default function App(): React.JSX.Element {
     );
   }
 
+  if (!state.signedOut && state.syncBlocked && !state.snapshot) {
+    return (
+      <div className="gate">
+        <div className="card gate-card">
+          <h1>Basket</h1>
+          <p data-testid="check-failed" role="status">
+            Could not check whether sign-out is pending, so nothing is loaded yet.
+          </p>
+          <button type="button" className="button primary" data-testid="retry-check" onClick={() => void store.recheck()}>
+            Try again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (state.signedOut) {
     return (
       <div className="gate">
@@ -102,6 +118,12 @@ export default function App(): React.JSX.Element {
         </div>
       </header>
       <main className="shell workspace">
+        {snapshot && state.syncBlocked && (
+          <div className="sync-banner" role="status">
+            <span>Sync is paused: sign-out state could not be checked.</span>
+            <button type="button" className="button small quiet" onClick={() => void store.recheck()}>Try again</button>
+          </div>
+        )}
         {!snapshot && (
           <div className="sync-banner" role="status">
             <span>{state.online ? "Loading your lists…" : "Offline — showing what you have."}</span>
