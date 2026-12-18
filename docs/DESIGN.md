@@ -186,15 +186,25 @@ in SQLite behind an opaque `HttpOnly`, `Secure`, `SameSite=Lax` cookie, as in
 family-tab.
 
 Sign-out purges the local snapshot and queue and records a pending sign-out
-marker in the same IndexedDB transaction, then calls `POST /auth/logout`. Only
-a 204 from that endpoint confirms it; any other answer, a redirect or a network
-error leaves the marker in place. Every local read checks the marker with the
-snapshot, so a startup, a reconnect or another open tab finds a pending
-sign-out before anything is shown or fetched. The app then stays signed out,
-says sign-out is not finished, and retries (one tab at a time) on reconnect
-and from a button. Sign-in is offered again only once the server has confirmed
-and the marker is confirmed removed. If the marker cannot be read, private
-sync stays blocked and the app offers a retry.
+marker in the same IndexedDB transaction, then calls `POST /auth/logout` (10
+second timeout, no redirects). Only a 204 confirms it; any other answer, a
+timeout or a network error leaves the marker in place. The purge itself is
+retried until it succeeds, so a failed purge never counts as signed out.
+Every local read checks the marker together with the snapshot, on startup,
+reconnect and when a tab becomes visible (even offline), so another tab's
+pending sign-out is found before anything is shown or fetched. The app then
+stays signed out, says sign-out is not finished, and retries on reconnect and
+from a button. Each sign-out has its own generation: a retry removes only the
+marker of the sign-out the server confirmed, never a newer one. Sign-in is
+offered again only once the server has confirmed and that marker is confirmed
+removed.
+
+Persisted state that cannot be read or opened fails closed: the app stays
+signed out of private data, blocks sync and offers Try again. Logout attempts
+from several tabs are serialized with a Web Lock (available in every current
+browser); without Web Locks only attempts within one tab are serialized, so
+two tabs could post logout at the same time. That is a known limit of old
+browsers, not worth an IndexedDB lock protocol.
 
 ### Offline
 

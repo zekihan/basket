@@ -130,30 +130,42 @@ async function updateTransaction(
   return { snapshot, queue, generation, operationRevision };
 }
 
-export async function clearLocal(db: BasketDB, options: { pendingLogout?: boolean } = {}): Promise<void> {
+/** Purges local data. Returns the new generation, which identifies this sign-out. */
+export async function clearLocal(db: BasketDB, options: { pendingLogout?: boolean } = {}): Promise<number> {
   const tx = db.transaction(STORES, "readwrite");
   const meta = tx.objectStore("meta");
   const previous = await meta.get(KEY);
+  const generation = (previous?.generation ?? 0) + 1;
   await Promise.all([
     // Reject writes from tabs that still hold state from before sign-out.
     // The marker is written with the purge, so a reload cannot see one without the other.
-    meta.put({ generation: (previous?.generation ?? 0) + 1, ...(options.pendingLogout ? { pendingLogout: true } : {}) }, KEY),
+    meta.put({ generation, ...(options.pendingLogout ? { pendingLogout: true } : {}) }, KEY),
     tx.objectStore("snapshot").clear(),
     tx.objectStore("queue").clear(),
   ]);
   await tx.done;
+  return generation;
 }
 
-export async function readPendingLogout(db: BasketDB): Promise<boolean> {
-  return (await db.get("meta", KEY))?.pendingLogout === true;
+/** The generation of the unfinished sign-out, if any. */
+export async function readPendingLogout(db: BasketDB): Promise<number | undefined> {
+  const meta = await db.get("meta", KEY);
+  return meta?.pendingLogout ? (meta.generation ?? 0) : undefined;
 }
 
-export async function finishPendingLogout(db: BasketDB): Promise<void> {
+/**
+ * Removes the marker of one sign-out, never a newer one. Returns true while a
+ * marker is still stored, which means another sign-out is pending.
+ */
+export async function finishPendingLogout(db: BasketDB, generation: number): Promise<boolean> {
   const tx = db.transaction("meta", "readwrite");
   const meta = await tx.store.get(KEY);
-  if (meta?.pendingLogout) {
+  let remaining = !!meta?.pendingLogout;
+  if (meta?.pendingLogout && (meta.generation ?? 0) === generation) {
     const { pendingLogout: _, ...rest } = meta;
     await tx.store.put(rest, KEY);
+    remaining = false;
   }
   await tx.done;
+  return remaining;
 }

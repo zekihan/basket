@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import "fake-indexeddb/auto";
-import { clearLocal, openBasketDB, readLocal, readPendingLogout } from "../src/data/db.ts";
+import { clearLocal, openBasketDB, readLocal, readPendingLogout, writeLocal } from "../src/data/db.ts";
 import { emptySnapshot } from "../src/data/logic.ts";
 import { Store } from "../src/data/store.ts";
 
@@ -251,7 +251,7 @@ test("keeps sign-in unavailable until the persisted marker is removed", { timeou
   assert.equal(calls.filter(url => url === "/auth/logout").length, 1);
 
   const db = await openBasketDB();
-  assert.equal(await readPendingLogout(db), true);
+  assert.notEqual(await readPendingLogout(db), undefined);
   db.close();
 
   failing = false;
@@ -259,7 +259,7 @@ test("keeps sign-in unavailable until the persisted marker is removed", { timeou
   assert.equal(tab.getState().logoutPending, false);
   assert.equal(calls.filter(url => url === "/auth/logout").length, 1, "local cleanup retries without a second logout");
   const check = await openBasketDB();
-  assert.equal(await readPendingLogout(check), false);
+  assert.equal(await readPendingLogout(check), undefined);
   check.close();
 
   calls.length = 0;
@@ -290,4 +290,198 @@ test("a failed marker read blocks private sync and offers a retry", { timeout: 5
   await tab.recheck();
   assert.equal(tab.getState().syncBlocked, false);
   assert.deepEqual(tab.getState().snapshot, privateSnapshot);
+});
+
+function failTransactions(t: { mock: { method: typeof import("node:test").mock.method } }, fails: (args: Parameters<IDBDatabase["transaction"]>) => boolean) {
+  const transaction = IDBDatabase.prototype.transaction;
+  t.mock.method(IDBDatabase.prototype, "transaction", function (this: IDBDatabase, ...args: Parameters<IDBDatabase["transaction"]>) {
+    if (fails(args)) throw new DOMException("closed", "InvalidStateError");
+    return transaction.apply(this, args);
+  });
+}
+
+test("a rejected database open blocks private sync and can be retried", { timeout: 5000 }, async t => {
+  let answer = 503;
+  const { calls } = server(t, () => new Response(null, { status: answer }));
+  const tab = new Store();
+  await tab.startup();
+  await tab.signOut();
+  calls.length = 0;
+
+  const open = t.mock.method(indexedDB, "open", () => {
+    throw new DOMException("version", "VersionError");
+  });
+  const reload = new Store();
+  await reload.startup();
+  assert.equal(reload.getState().syncBlocked, true);
+  assert.equal(reload.getState().snapshot, null);
+  assert.ok(!calls.includes("/api/snapshot"));
+
+  open.mock.restore();
+  await reload.recheck();
+  assert.equal(reload.getState().syncBlocked, false, "the rejected open is not cached");
+  assert.equal(reload.getState().logoutPending, true);
+  assert.equal(reload.getState().snapshot, null);
+  assert.ok(!calls.includes("/api/snapshot"));
+
+  answer = 204;
+  await reload.finishLogout();
+  await tab.finishLogout();
+});
+
+test("a failed purge is retried together with the logout", { timeout: 5000 }, async t => {
+  const { calls } = server(t, () => new Response(null, { status: 204 }));
+  let failing = false;
+  failTransactions(t, args => failing && Array.isArray(args[0]) && args[1] === "readwrite");
+  const tab = new Store();
+  await tab.startup();
+  failing = true;
+  await tab.signOut();
+  assert.equal(tab.getState().logoutPending, true, "not finished: the cache is still stored");
+  assert.ok(!calls.includes("/auth/logout"));
+
+  failing = false;
+  await tab.finishLogout();
+  assert.equal(tab.getState().logoutPending, false);
+  assert.equal(calls.filter(url => url === "/auth/logout").length, 1);
+  const db = await openBasketDB();
+  assert.equal((await readLocal(db)).snapshot, null);
+  assert.equal(await readPendingLogout(db), undefined);
+  db.close();
+});
+
+test("a stale cleanup does not remove a newer pending sign-out", { timeout: 5000 }, async t => {
+  let answer = 204;
+  const { calls } = server(t, () => new Response(null, { status: answer }));
+  let failing = false;
+  failTransactions(t, args => failing && args[0] === "meta" && args[1] === "readwrite");
+  const stale = new Store();
+  await stale.startup();
+  failing = true;
+  await stale.signOut();
+  assert.equal(stale.getState().logoutPending, true);
+  failing = false;
+
+  const other = new Store();
+  await other.startup();
+  await other.finishLogout();
+  const session = new Store();
+  await session.startup();
+  assert.deepEqual(session.getState().snapshot, privateSnapshot);
+  answer = 503;
+  await session.signOut();
+  assert.equal(session.getState().logoutPending, true);
+
+  calls.length = 0;
+  await stale.finishLogout();
+  const db = await openBasketDB();
+  assert.notEqual(await readPendingLogout(db), undefined, "the newer marker survives");
+  db.close();
+  assert.equal(stale.getState().logoutPending, true);
+  const reload = new Store();
+  await reload.startup();
+  assert.equal(reload.getState().snapshot, null);
+  assert.ok(!calls.includes("/api/snapshot"));
+
+  answer = 204;
+  await session.finishLogout();
+  await stale.finishLogout();
+  await reload.finishLogout();
+  assert.equal(stale.getState().logoutPending, false);
+});
+
+test("an offline peer drops its private lists when it becomes visible after a sign-out", { timeout: 5000 }, async t => {
+  let answer = 503;
+  const { calls } = server(t, () => new Response(null, { status: answer }));
+  const db = await openBasketDB();
+  await writeLocal(db, { snapshot: privateSnapshot });
+  db.close();
+
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+  const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  Object.assign(globalThis, { window: new EventTarget(), document: doc });
+  const peer = new Store();
+  try {
+    await peer.startup();
+    assert.deepEqual(peer.getState().snapshot, privateSnapshot);
+
+    // No sign-out happened: the cached lists stay.
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(peer.getState().snapshot, privateSnapshot);
+
+    Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
+    const tab = new Store();
+    await tab.signOut();
+    Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+    calls.length = 0;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(peer.getState().signedOut, true);
+    assert.equal(peer.getState().logoutPending, true);
+    assert.equal(peer.getState().snapshot, null);
+    assert.ok(!calls.includes("/api/snapshot"));
+
+    answer = 204;
+    await tab.finishLogout();
+    await peer.finishLogout();
+  } finally {
+    Reflect.deleteProperty(globalThis, "window");
+    Reflect.deleteProperty(globalThis, "document");
+  }
+});
+
+test("overlapping tabs send one logout while the first is in flight", { timeout: 5000 }, async t => {
+  let chain = Promise.resolve();
+  const locks = {
+    request: (_name: string, callback: () => Promise<void>) => {
+      const run = chain.then(callback);
+      chain = run.then(() => undefined, () => undefined);
+      return run;
+    },
+  };
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: true, locks }, configurable: true });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const inFlight = new Promise<void>(resolve => { started = resolve; });
+  const { calls } = server(t, async () => {
+    started();
+    await held;
+    return new Response(null, { status: 204 });
+  });
+  const first = new Store();
+  const signingOut = first.signOut();
+  await inFlight;
+
+  const second = new Store();
+  await second.startup();
+  assert.equal(second.getState().logoutPending, true);
+  assert.equal(calls.filter(url => url === "/auth/logout").length, 1, "the second tab waits for the first");
+
+  release();
+  await signingOut;
+  await second.finishLogout();
+  assert.equal(calls.filter(url => url === "/auth/logout").length, 1, "no second logout after the first completed");
+  assert.equal(second.getState().logoutPending, false);
+});
+
+test("a stalled logout request times out and is retried", { timeout: 5000 }, async t => {
+  let stall = true;
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    calls.push(url);
+    if (url !== "/auth/logout") return Response.json(privateSnapshot);
+    if (!stall) return new Response(null, { status: 204 });
+    return new Promise<Response>((_, reject) => {
+      options?.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+    });
+  });
+  const tab = new Store({ logoutTimeoutMs: 20 });
+  await tab.signOut();
+  assert.equal(tab.getState().logoutPending, true);
+
+  stall = false;
+  await tab.finishLogout();
+  assert.equal(tab.getState().logoutPending, false);
 });

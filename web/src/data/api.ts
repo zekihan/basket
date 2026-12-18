@@ -53,9 +53,14 @@ export async function getMe(signal?: AbortSignal): Promise<Me> {
   return (await response.json()) as Me;
 }
 
-export async function postLogout(): Promise<void> {
+export async function postLogout(timeoutMs = 10000): Promise<void> {
   // Only the endpoint's own 204 confirms the session ended; a proxy answer or redirect does not.
-  const response = await fetch("/auth/logout", { method: "POST", credentials: "same-origin", redirect: "error" });
+  const response = await fetch("/auth/logout", {
+    method: "POST",
+    credentials: "same-origin",
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   if (response.status !== 204) throw new ApiError(response.status, `logout failed: ${response.status}`);
 }
 
