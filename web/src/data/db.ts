@@ -28,7 +28,7 @@ const NAME = "basket";
 const KEY = "state";
 const STORES = ["meta", "snapshot", "queue"] as const;
 
-export function openBasketDB(): Promise<BasketDB> {
+export function openBasketDB(onClose?: () => void): Promise<BasketDB> {
   // Version 1 tabs replace the entire queue. Close those connections on upgrade.
   return openDB<BasketDBSchema>(NAME, 2, {
     upgrade(db, oldVersion) {
@@ -40,7 +40,9 @@ export function openBasketDB(): Promise<BasketDB> {
     },
     blocking(_current, _next, event) {
       (event.target as IDBDatabase).close();
+      onClose?.();
     },
+    terminated: onClose,
   });
 }
 

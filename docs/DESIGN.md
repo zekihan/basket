@@ -208,7 +208,10 @@ pending sign-out.
 Persisted state that cannot be read or opened fails closed: the private lists
 are replaced by a Try again screen even if a snapshot is in memory, and sync
 is blocked until a read confirms the state. Coming back to a tab with no lists
-loaded resumes loading.
+loaded resumes loading. While the check is blocked, an active sender stops
+instead of repeating a batch. A database connection that was terminated or that
+failed is dropped and reopened by the next attempt (Try again or Retry
+sign-out).
 
 Logout attempts from several tabs are serialized with a Web Lock (available in every current
 browser); without Web Locks only attempts within one tab are serialized, so

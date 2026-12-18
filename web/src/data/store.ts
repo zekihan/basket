@@ -87,12 +87,25 @@ export class Store {
   }
 
   private db(): Promise<BasketDB> {
-    this.dbPromise ??= openBasketDB().catch(error => {
-      // Let a later attempt reopen the database.
-      this.dbPromise = null;
-      throw error;
-    });
+    if (!this.dbPromise) {
+      // A closed or failed connection must not stay cached: a later attempt reopens it.
+      const forget = () => {
+        if (this.dbPromise === promise) this.dbPromise = null;
+      };
+      const promise: Promise<BasketDB> = openBasketDB(forget).catch(error => {
+        forget();
+        throw error;
+      });
+      this.dbPromise = promise;
+    }
     return this.dbPromise;
+  }
+
+  /** Drops the cached connection after a transaction failed, so the next attempt opens a fresh one. */
+  private resetDb(): void {
+    const old = this.dbPromise;
+    this.dbPromise = null;
+    void old?.then(db => db.close(), () => undefined);
   }
 
   private updateLocal(change?: LocalChange): Promise<LocalState | undefined> {
@@ -125,13 +138,14 @@ export class Store {
     try {
       local = await (change ? writeLocal(db, change, generation) : readLocal(db));
     } catch {
+      this.resetDb();
       if (!change) {
         if (!this.state.signedOut) this.setState({ syncBlocked: true });
         return;
       }
       // Before keeping the change in memory only, make sure no sign-out happened meanwhile.
       try {
-        const check = await readLocal(db);
+        const check = await readLocal(await this.db());
         if (check.pendingLogout || (generation !== undefined && generation !== check.generation)) local = check;
       } catch {
         if (!this.state.signedOut) this.setState({ syncBlocked: true });
@@ -235,7 +249,7 @@ export class Store {
       if (this.state.signedOut) return;
       await this.updateLocal({ snapshot, expectedOperationRevision: local?.operationRevision });
     }
-    while (!this.state.signedOut && this.state.online && this.state.queue.length > 0) {
+    while (!this.state.signedOut && !this.state.syncBlocked && this.state.online && this.state.queue.length > 0) {
       const [batch] = batchOps(this.state.queue, BATCH);
       const response = await postOps(batch);
       if (this.state.signedOut) return;
@@ -342,6 +356,7 @@ export class Store {
       if (locks) await locks.request("basket-logout", () => this.runLogout());
       else await this.runLogout();
     } catch {
+      this.resetDb();
       const delay = this.logoutBackoffMs;
       this.logoutBackoffMs = Math.min(this.logoutBackoffMs * 2, 30000);
       this.logoutTimer = setTimeout(() => {

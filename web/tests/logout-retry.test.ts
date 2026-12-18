@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 import "fake-indexeddb/auto";
+import { forceCloseDatabase } from "fake-indexeddb";
+import { unwrap } from "idb";
+import type { IDBPDatabase } from "idb";
 import { clearLocal, openBasketDB, readLocal, readPendingLogout, writeLocal } from "../src/data/db.ts";
 import { emptySnapshot } from "../src/data/logic.ts";
 import { gateFor, Store } from "../src/data/store.ts";
@@ -651,4 +654,109 @@ test("becoming visible after a transient startup read failure loads the lists", 
     Reflect.deleteProperty(globalThis, "window");
     Reflect.deleteProperty(globalThis, "document");
   }
+});
+
+async function closeConnection(store: Store): Promise<void> {
+  // Make sure a connection is cached, then terminate it the way a browser can.
+  const open = Reflect.get(Store.prototype, "db") as () => Promise<IDBPDatabase>;
+  forceCloseDatabase(unwrap(await open.call(store)) as never);
+}
+
+test("a blocked sign-out check stops the sender from repeating an acknowledged batch", { timeout: 5000 }, async t => {
+  let answer = 503;
+  let sent = 0;
+  const firstSent = signal();
+  const releaseFirst = signal();
+  let failing = false;
+  failTransactions(t, args => failing && Array.isArray(args[0]));
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === "/auth/logout") return new Response(null, { status: answer });
+    assert.equal(url, "/api/ops");
+    sent += 1;
+    if (sent === 1) {
+      firstSent.resolve();
+      await releaseFirst.promise;
+    }
+    // Safety net: storage "recovers" so a looping sender cannot run forever.
+    if (sent >= 5) failing = false;
+    return Response.json({ snapshot: privateSnapshot, results: [{ op_id: edit.op_id, ok: true }] });
+  });
+
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+  const peer = reconnecting();
+  await peer.store.startup();
+  await peer.store.enqueue(edit);
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
+  peer.events.dispatchEvent(new Event("online"));
+  await firstSent.promise;
+
+  const tab = new Store();
+  await tab.signOut();
+  assert.equal(tab.getState().logoutPending, true);
+
+  failing = true;
+  releaseFirst.resolve();
+  await new Promise<void>(resolve => {
+    const done = () => (peer.store.getState().sending ? undefined : (unsubscribe(), resolve()));
+    const unsubscribe = peer.store.subscribe(done);
+    done();
+  });
+  assert.equal(peer.store.getState().syncBlocked, true);
+  assert.equal(sent, 1, "no second request while the sign-out state is unknown");
+
+  failing = false;
+  await peer.store.recheck();
+  assert.equal(sent, 1);
+  assert.equal(peer.store.getState().logoutPending, true);
+  assert.equal(peer.store.getState().snapshot, null);
+
+  answer = 204;
+  await tab.finishLogout();
+  await peer.store.finishLogout();
+});
+
+test("a terminated database connection is reopened by sign-out retries", { timeout: 5000 }, async t => {
+  let answer = 204;
+  const { calls } = server(t, () => new Response(null, { status: answer }));
+
+  // Closed before the purge.
+  const first = new Store();
+  await first.startup();
+  await closeConnection(first);
+  await first.signOut();
+  assert.equal(first.getState().logoutPending, false);
+  assert.equal(calls.filter(url => url === "/auth/logout").length, 1);
+  const db = await openBasketDB();
+  assert.equal((await readLocal(db)).snapshot, null);
+  assert.equal(await readPendingLogout(db), undefined);
+  db.close();
+
+  // Closed after a failed logout.
+  answer = 503;
+  const second = new Store();
+  await second.startup();
+  await second.signOut();
+  assert.equal(second.getState().logoutPending, true);
+  await closeConnection(second);
+  answer = 204;
+  await second.finishLogout();
+  assert.equal(second.getState().logoutPending, false);
+  const check = await openBasketDB();
+  assert.equal(await readPendingLogout(check), undefined);
+  check.close();
+});
+
+test("Try again reopens a terminated connection and shows the lists when nothing was signed out", { timeout: 5000 }, async t => {
+  server(t, () => new Response(null, { status: 204 }));
+  const db = await openBasketDB();
+  await writeLocal(db, { snapshot: privateSnapshot });
+  db.close();
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+  const tab = new Store();
+  await tab.startup();
+  assert.deepEqual(tab.getState().snapshot, privateSnapshot);
+  await closeConnection(tab);
+  await tab.recheck();
+  assert.equal(gateFor(tab.getState()), null);
+  assert.deepEqual(tab.getState().snapshot, privateSnapshot);
 });
