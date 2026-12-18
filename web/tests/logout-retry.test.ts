@@ -3,7 +3,14 @@ import { beforeEach, test } from "node:test";
 import "fake-indexeddb/auto";
 import { clearLocal, openBasketDB, readLocal, readPendingLogout, writeLocal } from "../src/data/db.ts";
 import { emptySnapshot } from "../src/data/logic.ts";
-import { Store } from "../src/data/store.ts";
+import { gateFor, Store } from "../src/data/store.ts";
+import type { Op } from "../src/types.ts";
+
+function signal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 const privateSnapshot = { ...emptySnapshot(), today: "2026-12-18" };
 
@@ -484,4 +491,164 @@ test("a stalled logout request times out and is retried", { timeout: 5000 }, asy
   stall = false;
   await tab.finishLogout();
   assert.equal(tab.getState().logoutPending, false);
+});
+
+const edit: Op = { op_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW", type: "add_item", id: "coffee", fields: { title: "coffee" } };
+
+test("a stale purge retry leaves a newer session's data and does not sign it out", { timeout: 5000 }, async t => {
+  const { calls } = server(t, () => new Response(null, { status: 204 }));
+  let failing = false;
+  failTransactions(t, args => failing && Array.isArray(args[0]) && args[1] === "readwrite");
+  const stale = new Store();
+  await stale.startup();
+  failing = true;
+  await stale.signOut();
+  assert.equal(stale.getState().logoutPending, true);
+  failing = false;
+
+  const other = new Store();
+  await other.startup();
+  await other.signOut();
+  assert.equal(other.getState().logoutPending, false);
+
+  // Signed in again, and editing offline.
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+  const session = new Store();
+  await session.startup();
+  await session.enqueue(edit);
+  const before = await openBasketDB();
+  const saved = await readLocal(before);
+  before.close();
+  assert.deepEqual(saved.queue, [edit]);
+
+  calls.length = 0;
+  await stale.finishLogout();
+  assert.ok(!calls.includes("/auth/logout"), "the old retry must not post logout");
+  assert.equal(stale.getState().logoutPending, false);
+  const after = await openBasketDB();
+  const kept = await readLocal(after);
+  after.close();
+  assert.deepEqual(kept.queue, [edit]);
+  assert.equal(kept.generation, saved.generation);
+});
+
+test("a failed write cannot publish a delayed snapshot past a pending sign-out", { timeout: 5000 }, async t => {
+  let answer = 503;
+  const snapshotAsked = signal();
+  const releaseSnapshot = signal();
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === "/auth/logout") return new Response(null, { status: answer });
+    snapshotAsked.resolve();
+    await releaseSnapshot.promise;
+    return Response.json(privateSnapshot);
+  });
+  let failing = false;
+  failTransactions(t, args => failing && Array.isArray(args[0]) && args[1] === "readwrite");
+
+  const peer = new Store();
+  const starting = peer.startup();
+  await snapshotAsked.promise;
+
+  const tab = new Store();
+  await tab.signOut();
+  assert.equal(tab.getState().logoutPending, true);
+
+  failing = true;
+  releaseSnapshot.resolve();
+  await starting;
+  failing = false;
+  assert.equal(peer.getState().snapshot, null);
+  assert.equal(peer.getState().signedOut, true);
+  assert.equal(peer.getState().logoutPending, true);
+
+  answer = 204;
+  await tab.finishLogout();
+  await peer.finishLogout();
+});
+
+test("private lists are replaced by the retry gate whenever the sign-out state cannot be checked", { timeout: 5000 }, async t => {
+  let answer = 503;
+  server(t, () => new Response(null, { status: answer }));
+  const db = await openBasketDB();
+  await writeLocal(db, { snapshot: privateSnapshot });
+  db.close();
+  let failing = false;
+  failTransactions(t, args => failing && args[1] !== "readwrite");
+
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+  const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  Object.assign(globalThis, { window: new EventTarget(), document: doc });
+  const peer = new Store();
+  try {
+    await peer.startup();
+    assert.deepEqual(peer.getState().snapshot, privateSnapshot);
+    assert.equal(gateFor(peer.getState()), null);
+
+    Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
+    const tab = new Store();
+    await tab.signOut();
+    Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+
+    failing = true;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(peer.getState().syncBlocked, true);
+    assert.equal(gateFor(peer.getState()), "check-failed", "lists stay hidden although a snapshot is in memory");
+
+    failing = false;
+    const gates: unknown[] = [];
+    peer.subscribe(() => gates.push(gateFor(peer.getState())));
+    await peer.recheck();
+    assert.ok(!gates.includes(null), "no moment shows the lists before the state is verified");
+    assert.equal(gateFor(peer.getState()), "logout-pending");
+    assert.equal(peer.getState().snapshot, null);
+
+    answer = 204;
+    await tab.finishLogout();
+    await peer.finishLogout();
+  } finally {
+    Reflect.deleteProperty(globalThis, "window");
+    Reflect.deleteProperty(globalThis, "document");
+  }
+
+  // Without a sign-out the offline data comes back after Try again.
+  await openBasketDB().then(async handle => {
+    await writeLocal(handle, { snapshot: privateSnapshot });
+    handle.close();
+  });
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+  const calm = new Store();
+  await calm.startup();
+  failing = true;
+  await calm.sendQueue();
+  await calm.recheck();
+  assert.equal(gateFor(calm.getState()), "check-failed");
+  failing = false;
+  await calm.recheck();
+  assert.equal(gateFor(calm.getState()), null);
+  assert.deepEqual(calm.getState().snapshot, privateSnapshot);
+});
+
+test("becoming visible after a transient startup read failure loads the lists", { timeout: 5000 }, async t => {
+  const { calls } = server(t, () => new Response(null, { status: 204 }));
+  let failing = true;
+  failTransactions(t, args => failing && args[1] !== "readwrite");
+  const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  Object.assign(globalThis, { window: new EventTarget(), document: doc });
+  try {
+    const tab = new Store();
+    await tab.startup();
+    assert.equal(tab.getState().syncBlocked, true);
+    assert.equal(calls.length, 0);
+
+    failing = false;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(tab.getState().syncBlocked, false);
+    assert.ok(calls.includes("/api/snapshot"));
+    assert.deepEqual(tab.getState().snapshot, privateSnapshot);
+  } finally {
+    Reflect.deleteProperty(globalThis, "window");
+    Reflect.deleteProperty(globalThis, "document");
+  }
 });

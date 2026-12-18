@@ -130,11 +130,22 @@ async function updateTransaction(
   return { snapshot, queue, generation, operationRevision };
 }
 
-/** Purges local data. Returns the new generation, which identifies this sign-out. */
-export async function clearLocal(db: BasketDB, options: { pendingLogout?: boolean } = {}): Promise<number> {
+/**
+ * Purges local data. Returns the new generation, which identifies this sign-out,
+ * or undefined when `expectedGeneration` no longer matches: a newer session owns
+ * the data and is left alone.
+ */
+export async function clearLocal(
+  db: BasketDB,
+  options: { pendingLogout?: boolean; expectedGeneration?: number } = {},
+): Promise<number | undefined> {
   const tx = db.transaction(STORES, "readwrite");
   const meta = tx.objectStore("meta");
   const previous = await meta.get(KEY);
+  if (options.expectedGeneration !== undefined && (previous?.generation ?? 0) !== options.expectedGeneration) {
+    await tx.done;
+    return undefined;
+  }
   const generation = (previous?.generation ?? 0) + 1;
   await Promise.all([
     // Reject writes from tabs that still hold state from before sign-out.

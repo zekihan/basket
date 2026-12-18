@@ -199,9 +199,18 @@ marker of the sign-out the server confirmed, never a newer one. Sign-in is
 offered again only once the server has confirmed and that marker is confirmed
 removed.
 
-Persisted state that cannot be read or opened fails closed: the app stays
-signed out of private data, blocks sync and offers Try again. Logout attempts
-from several tabs are serialized with a Web Lock (available in every current
+A purge retry only runs if the local data still belongs to the sign-out that
+started it; a newer session's data and queued edits are left alone. A change
+that could only be kept in memory (a failed write) is first checked against the
+marker and generation, so a delayed response cannot show private lists past a
+pending sign-out.
+
+Persisted state that cannot be read or opened fails closed: the private lists
+are replaced by a Try again screen even if a snapshot is in memory, and sync
+is blocked until a read confirms the state. Coming back to a tab with no lists
+loaded resumes loading.
+
+Logout attempts from several tabs are serialized with a Web Lock (available in every current
 browser); without Web Locks only attempts within one tab are serialized, so
 two tabs could post logout at the same time. That is a known limit of old
 browsers, not worth an IndexedDB lock protocol.

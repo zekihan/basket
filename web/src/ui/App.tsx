@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type React from "react";
-import { getStore } from "../data/index.ts";
+import { gateFor, getStore } from "../data/index.ts";
 import { archivedItems, boughtItems, ulid } from "../data/logic.ts";
 import { ListTab, QuickAdd } from "./Lists.tsx";
 import { ItemSheet, PurchaseSheet } from "./ItemSheet.tsx";
@@ -40,7 +40,9 @@ export default function App(): React.JSX.Element {
     };
   }, [state.lastMutationAt]);
 
-  if (state.signedOut && state.logoutPending) {
+  const gate = gateFor(state);
+
+  if (gate === "logout-pending") {
     return (
       <div className="gate">
         <div className="card gate-card">
@@ -57,7 +59,7 @@ export default function App(): React.JSX.Element {
     );
   }
 
-  if (!state.signedOut && state.syncBlocked && !state.snapshot) {
+  if (gate === "check-failed") {
     return (
       <div className="gate">
         <div className="card gate-card">
@@ -73,7 +75,7 @@ export default function App(): React.JSX.Element {
     );
   }
 
-  if (state.signedOut) {
+  if (gate === "sign-in") {
     return (
       <div className="gate">
         <div className="card gate-card">
@@ -118,12 +120,6 @@ export default function App(): React.JSX.Element {
         </div>
       </header>
       <main className="shell workspace">
-        {snapshot && state.syncBlocked && (
-          <div className="sync-banner" role="status">
-            <span>Sync is paused: sign-out state could not be checked.</span>
-            <button type="button" className="button small quiet" onClick={() => void store.recheck()}>Try again</button>
-          </div>
-        )}
         {!snapshot && (
           <div className="sync-banner" role="status">
             <span>{state.online ? "Loading your lists…" : "Offline — showing what you have."}</span>

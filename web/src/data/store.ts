@@ -37,6 +37,7 @@ export class Store {
   private loggingOut: Promise<void> | null = null;
   private confirmedGeneration: number | undefined;
   private purgePending = false;
+  private purgeGeneration: number | undefined;
   private logoutTimeoutMs: number;
   private lastToastId = 0;
   private generation: number | undefined;
@@ -67,7 +68,8 @@ export class Store {
           return;
         }
         // Another tab may have signed out: look at the shared state even when offline.
-        void this.updateLocal().then(() => this.sendQueue());
+        // Without a snapshot, also resume what a failed startup read skipped.
+        void this.updateLocal().then(() => this.sendQueue(this.state.snapshot === null));
       });
     }
   }
@@ -124,6 +126,14 @@ export class Store {
       local = await (change ? writeLocal(db, change, generation) : readLocal(db));
     } catch {
       if (!change) {
+        if (!this.state.signedOut) this.setState({ syncBlocked: true });
+        return;
+      }
+      // Before keeping the change in memory only, make sure no sign-out happened meanwhile.
+      try {
+        const check = await readLocal(db);
+        if (check.pendingLogout || (generation !== undefined && generation !== check.generation)) local = check;
+      } catch {
         if (!this.state.signedOut) this.setState({ syncBlocked: true });
         return;
       }
@@ -289,6 +299,7 @@ export class Store {
     this.enterPendingLogout(false);
     // The purge is retried with the logout until it is confirmed.
     this.purgePending = true;
+    this.purgeGeneration = this.generation;
     await this.finishLogout();
   }
 
@@ -311,7 +322,7 @@ export class Store {
 
   /** Checks the sign-out marker again after it could not be read. */
   async recheck(): Promise<void> {
-    this.setState({ syncBlocked: false });
+    // syncBlocked stays set until a read succeeds, so nothing private shows meanwhile.
     await this.startup();
   }
 
@@ -322,7 +333,8 @@ export class Store {
       if (this.purgePending) {
         // Purge and mark the sign-out unfinished in one transaction, so a reload
         // never sees the session as ended while the server cookie is still valid.
-        await clearLocal(await this.db(), { pendingLogout: true });
+        // Skipped when a newer session has taken over the data since this sign-out began.
+        await clearLocal(await this.db(), { pendingLogout: true, expectedGeneration: this.purgeGeneration });
         this.purgePending = false;
       }
       // One attempt at a time across tabs, so a stale retry cannot end a newer session.
@@ -369,6 +381,14 @@ export class Store {
       return [];
     }
   }
+}
+
+export type Gate = "logout-pending" | "sign-in" | "check-failed" | null;
+
+/** What replaces the lists, if anything. Private lists never show while the sign-out state is unknown. */
+export function gateFor(state: StoreState): Gate {
+  if (state.signedOut) return state.logoutPending ? "logout-pending" : "sign-in";
+  return state.syncBlocked ? "check-failed" : null;
 }
 
 let shared: Store | null = null;
