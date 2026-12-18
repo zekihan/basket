@@ -1,5 +1,5 @@
 import { ApiError, downloadExport, getSnapshot, getSimilar, postLogout, postOps } from "./api.ts";
-import { clearLocal, openBasketDB, readLocal, writeLocal } from "./db.ts";
+import { clearLocal, finishPendingLogout, openBasketDB, readLocal, readPendingLogout, writeLocal } from "./db.ts";
 import { batchOps, emptySnapshot, filterAckedOps, rebaseSnapshot, ulid } from "./logic.ts";
 import type { BasketDB, LocalChange, LocalState } from "./db.ts";
 import type { Item, Op, Snapshot } from "../types.ts";
@@ -14,6 +14,8 @@ export interface StoreState {
   queue: Op[];
   online: boolean;
   signedOut: boolean;
+  logoutPending: boolean;
+  syncBlocked: boolean;
   sending: boolean;
   toasts: Toast[];
   lastMutationAt: number | null;
@@ -30,17 +32,27 @@ export class Store {
   private sendRequested: boolean | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = 1000;
+  private logoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private logoutBackoffMs = 1000;
+  private loggingOut: Promise<void> | null = null;
+  private confirmedGeneration: number | undefined;
+  private purgePending = false;
+  private purgeGeneration: number | undefined;
+  private logoutTimeoutMs: number;
   private lastToastId = 0;
   private generation: number | undefined;
   private volatileQueue: Op[] = [];
   private localUpdate = Promise.resolve<LocalState | undefined>(undefined);
 
-  constructor() {
+  constructor(options: { logoutTimeoutMs?: number } = {}) {
+    this.logoutTimeoutMs = options.logoutTimeoutMs ?? 10000;
     this.state = {
       snapshot: null,
       queue: [],
       online: typeof navigator === "undefined" ? true : navigator.onLine,
       signedOut: false,
+      logoutPending: false,
+      syncBlocked: false,
       sending: false,
       toasts: [],
       lastMutationAt: null,
@@ -50,7 +62,14 @@ export class Store {
       window.addEventListener("online", () => this.handleOnline());
       window.addEventListener("offline", () => this.handleOffline());
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") void this.sendQueue();
+        if (document.visibilityState !== "visible") return;
+        if (this.state.logoutPending) {
+          void this.finishLogout();
+          return;
+        }
+        // Another tab may have signed out: look at the shared state even when offline.
+        // Without a snapshot, also resume what a failed startup read skipped.
+        void this.updateLocal().then(() => this.sendQueue(this.state.snapshot === null));
       });
     }
   }
@@ -68,8 +87,25 @@ export class Store {
   }
 
   private db(): Promise<BasketDB> {
-    this.dbPromise ??= openBasketDB();
+    if (!this.dbPromise) {
+      // A closed or failed connection must not stay cached: a later attempt reopens it.
+      const forget = () => {
+        if (this.dbPromise === promise) this.dbPromise = null;
+      };
+      const promise: Promise<BasketDB> = openBasketDB(forget).catch(error => {
+        forget();
+        throw error;
+      });
+      this.dbPromise = promise;
+    }
     return this.dbPromise;
+  }
+
+  /** Drops the cached connection after a transaction failed, so the next attempt opens a fresh one. */
+  private resetDb(): void {
+    const old = this.dbPromise;
+    this.dbPromise = null;
+    void old?.then(db => db.close(), () => undefined);
   }
 
   private updateLocal(change?: LocalChange): Promise<LocalState | undefined> {
@@ -90,10 +126,38 @@ export class Store {
       change = { ...change, hasVolatileAck };
     }
     const generation = this.generation;
-    const local = await this.db()
-      .then(db => change ? writeLocal(db, change, generation) : readLocal(db))
-      .catch(() => null);
+    let local: LocalState | null = null;
+    let db: BasketDB;
+    try {
+      db = await this.db();
+    } catch {
+      // The sign-out marker cannot be checked: fail closed until it can be.
+      if (!this.state.signedOut) this.setState({ syncBlocked: true });
+      return;
+    }
+    try {
+      local = await (change ? writeLocal(db, change, generation) : readLocal(db));
+    } catch {
+      this.resetDb();
+      if (!change) {
+        if (!this.state.signedOut) this.setState({ syncBlocked: true });
+        return;
+      }
+      // Before keeping the change in memory only, make sure no sign-out happened meanwhile.
+      try {
+        const check = await readLocal(await this.db());
+        if (check.pendingLogout || (generation !== undefined && generation !== check.generation)) local = check;
+      } catch {
+        if (!this.state.signedOut) this.setState({ syncBlocked: true });
+        return;
+      }
+    }
     if (this.state.signedOut) return;
+    if (local?.pendingLogout) {
+      this.enterPendingLogout();
+      return;
+    }
+    if (local && this.state.syncBlocked) this.setState({ syncBlocked: false });
     if (!local) {
       if (!change) return;
       // IndexedDB can be unavailable. Keep local intent in memory for this tab.
@@ -127,8 +191,10 @@ export class Store {
   }
 
   async startup(): Promise<void> {
+    // The first local read also checks for an unfinished sign-out, which wins over
+    // everything else: no snapshot is shown or fetched while it is pending.
     await this.updateLocal();
-    if (!this.state.online) return;
+    if (this.state.signedOut || this.state.syncBlocked || !this.state.online) return;
     if (this.state.queue.length > 0) {
       void this.sendQueue();
       return;
@@ -138,7 +204,13 @@ export class Store {
 
   private handleOnline(): void {
     this.setState({ online: true });
+    if (this.state.logoutPending) {
+      this.logoutBackoffMs = 1000;
+      void this.finishLogout();
+      return;
+    }
     this.backoffMs = 1000;
+    // Every send reads the persisted sign-out marker before it fetches anything.
     void this.sendQueue(true);
   }
 
@@ -171,13 +243,13 @@ export class Store {
   private async syncQueue(refresh: boolean): Promise<void> {
     if (this.state.signedOut || !this.state.online) return;
     const local = await this.updateLocal();
-    if (this.state.signedOut || !this.state.online) return;
+    if (this.state.signedOut || this.state.syncBlocked || !this.state.online) return;
     if (this.state.queue.length === 0 && refresh) {
       const snapshot = await getSnapshot();
       if (this.state.signedOut) return;
       await this.updateLocal({ snapshot, expectedOperationRevision: local?.operationRevision });
     }
-    while (!this.state.signedOut && this.state.online && this.state.queue.length > 0) {
+    while (!this.state.signedOut && !this.state.syncBlocked && this.state.online && this.state.queue.length > 0) {
       const [batch] = batchOps(this.state.queue, BATCH);
       const response = await postOps(batch);
       if (this.state.signedOut) return;
@@ -196,7 +268,7 @@ export class Store {
       this.sendRequested = refresh || this.sendRequested === true;
       return;
     }
-    if (this.state.signedOut || !this.state.online) return;
+    if (this.state.signedOut || this.state.syncBlocked || !this.state.online) return;
     this.sending = true;
     this.setState({ sending: true });
     try {
@@ -238,21 +310,78 @@ export class Store {
   }
 
   async signOut(): Promise<void> {
+    this.enterPendingLogout(false);
+    // The purge is retried with the logout until it is confirmed.
+    this.purgePending = true;
+    this.purgeGeneration = this.generation;
+    await this.finishLogout();
+  }
+
+  private enterPendingLogout(retry = true): void {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.volatileQueue = [];
-    this.setState({ signedOut: true, snapshot: null, queue: [], toasts: [], retryIn: null });
+    this.setState({ signedOut: true, logoutPending: true, syncBlocked: false, snapshot: null, queue: [], toasts: [], retryIn: null });
+    if (retry && this.state.online) void this.finishLogout();
+  }
+
+  /** Retries an unfinished sign-out. Resolves once the server has ended the session. */
+  finishLogout(): Promise<void> {
+    if (!this.state.logoutPending) return Promise.resolve();
+    this.loggingOut ??= this.attemptLogout().finally(() => {
+      this.loggingOut = null;
+    });
+    return this.loggingOut;
+  }
+
+  /** Checks the sign-out marker again after it could not be read. */
+  async recheck(): Promise<void> {
+    // syncBlocked stays set until a read succeeds, so nothing private shows meanwhile.
+    await this.startup();
+  }
+
+  private async attemptLogout(): Promise<void> {
+    if (this.logoutTimer) clearTimeout(this.logoutTimer);
+    this.logoutTimer = null;
     try {
-      await postLogout();
+      if (this.purgePending) {
+        // Purge and mark the sign-out unfinished in one transaction, so a reload
+        // never sees the session as ended while the server cookie is still valid.
+        // Skipped when a newer session has taken over the data since this sign-out began.
+        await clearLocal(await this.db(), { pendingLogout: true, expectedGeneration: this.purgeGeneration });
+        this.purgePending = false;
+      }
+      // One attempt at a time across tabs, so a stale retry cannot end a newer session.
+      const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+      if (locks) await locks.request("basket-logout", () => this.runLogout());
+      else await this.runLogout();
     } catch {
-      // ignore
+      this.resetDb();
+      const delay = this.logoutBackoffMs;
+      this.logoutBackoffMs = Math.min(this.logoutBackoffMs * 2, 30000);
+      this.logoutTimer = setTimeout(() => {
+        this.logoutTimer = null;
+        void this.finishLogout();
+      }, delay);
+      return;
     }
-    try {
-      const db = await this.db();
-      await clearLocal(db);
-    } catch {
-      // ignore
+    this.logoutBackoffMs = 1000;
+    this.setState({ logoutPending: false });
+  }
+
+  private async runLogout(): Promise<void> {
+    const db = await this.db();
+    // Another tab may have finished this sign-out already; the marker is the only truth.
+    const generation = await readPendingLogout(db);
+    if (generation === undefined) return;
+    if (this.confirmedGeneration !== generation) {
+      await postLogout(this.logoutTimeoutMs);
+      this.confirmedGeneration = generation;
     }
+    // Sign-in stays unavailable until the marker is confirmed gone, so a later
+    // startup cannot log a fresh session out. A failure here retries only this step,
+    // and a newer sign-out's marker is never removed.
+    if (await finishPendingLogout(db, generation)) throw new Error("another sign-out is pending");
   }
 
   async exportJSON(): Promise<void> {
@@ -267,6 +396,14 @@ export class Store {
       return [];
     }
   }
+}
+
+export type Gate = "logout-pending" | "sign-in" | "check-failed" | null;
+
+/** What replaces the lists, if anything. Private lists never show while the sign-out state is unknown. */
+export function gateFor(state: StoreState): Gate {
+  if (state.signedOut) return state.logoutPending ? "logout-pending" : "sign-in";
+  return state.syncBlocked ? "check-failed" : null;
 }
 
 let shared: Store | null = null;

@@ -4,7 +4,7 @@ import type { Op, Snapshot } from "../types.ts";
 import { emptySnapshot, rebaseSnapshot } from "./logic.ts";
 
 export interface BasketDBSchema extends DBSchema {
-  meta: { key: string; value: { generation?: number; operationRevision?: number } };
+  meta: { key: string; value: { generation?: number; operationRevision?: number; pendingLogout?: boolean } };
   snapshot: { key: string; value: Snapshot };
   queue: { key: string; value: { op: Op; seq: number } };
 }
@@ -16,6 +16,8 @@ export interface LocalState {
   queue: Op[];
   generation: number;
   operationRevision: number;
+  // Present only while a sign-out is unfinished. Nothing is stored or returned then.
+  pendingLogout?: true;
 }
 
 export type LocalChange =
@@ -26,7 +28,7 @@ const NAME = "basket";
 const KEY = "state";
 const STORES = ["meta", "snapshot", "queue"] as const;
 
-export function openBasketDB(): Promise<BasketDB> {
+export function openBasketDB(onClose?: () => void): Promise<BasketDB> {
   // Version 1 tabs replace the entire queue. Close those connections on upgrade.
   return openDB<BasketDBSchema>(NAME, 2, {
     upgrade(db, oldVersion) {
@@ -38,7 +40,9 @@ export function openBasketDB(): Promise<BasketDB> {
     },
     blocking(_current, _next, event) {
       (event.target as IDBDatabase).close();
+      onClose?.();
     },
+    terminated: onClose,
   });
 }
 
@@ -83,6 +87,8 @@ async function updateTransaction(
 
   // The cached snapshot already includes the queue. Append to that projection,
   // or replace it with a server snapshot projected through the remaining queue.
+  if (meta?.pendingLogout) return { snapshot: null, queue: [], generation, operationRevision, pendingLogout: true };
+
   if (tx.mode === "readwrite" && change && (expectedGeneration === undefined || expectedGeneration === generation)) {
     const queueStore = tx.objectStore("queue");
     const snapshotStore = tx.objectStore("snapshot");
@@ -114,7 +120,7 @@ async function updateTransaction(
         snapshot = rebaseSnapshot(change.snapshot, queue);
         if (change.acked) {
           operationRevision += 1;
-          await tx.objectStore("meta").put({ generation, operationRevision }, KEY);
+          await tx.objectStore("meta").put({ ...meta, generation, operationRevision }, KEY);
         }
         await Promise.all([
           ...acknowledged.map(op => queueStore.delete(op.op_id)),
@@ -126,15 +132,53 @@ async function updateTransaction(
   return { snapshot, queue, generation, operationRevision };
 }
 
-export async function clearLocal(db: BasketDB): Promise<void> {
+/**
+ * Purges local data. Returns the new generation, which identifies this sign-out,
+ * or undefined when `expectedGeneration` no longer matches: a newer session owns
+ * the data and is left alone.
+ */
+export async function clearLocal(
+  db: BasketDB,
+  options: { pendingLogout?: boolean; expectedGeneration?: number } = {},
+): Promise<number | undefined> {
   const tx = db.transaction(STORES, "readwrite");
   const meta = tx.objectStore("meta");
   const previous = await meta.get(KEY);
+  if (options.expectedGeneration !== undefined && (previous?.generation ?? 0) !== options.expectedGeneration) {
+    await tx.done;
+    return undefined;
+  }
+  const generation = (previous?.generation ?? 0) + 1;
   await Promise.all([
     // Reject writes from tabs that still hold state from before sign-out.
-    meta.put({ generation: (previous?.generation ?? 0) + 1 }, KEY),
+    // The marker is written with the purge, so a reload cannot see one without the other.
+    meta.put({ generation, ...(options.pendingLogout ? { pendingLogout: true } : {}) }, KEY),
     tx.objectStore("snapshot").clear(),
     tx.objectStore("queue").clear(),
   ]);
   await tx.done;
+  return generation;
+}
+
+/** The generation of the unfinished sign-out, if any. */
+export async function readPendingLogout(db: BasketDB): Promise<number | undefined> {
+  const meta = await db.get("meta", KEY);
+  return meta?.pendingLogout ? (meta.generation ?? 0) : undefined;
+}
+
+/**
+ * Removes the marker of one sign-out, never a newer one. Returns true while a
+ * marker is still stored, which means another sign-out is pending.
+ */
+export async function finishPendingLogout(db: BasketDB, generation: number): Promise<boolean> {
+  const tx = db.transaction("meta", "readwrite");
+  const meta = await tx.store.get(KEY);
+  let remaining = !!meta?.pendingLogout;
+  if (meta?.pendingLogout && (meta.generation ?? 0) === generation) {
+    const { pendingLogout: _, ...rest } = meta;
+    await tx.store.put(rest, KEY);
+    remaining = false;
+  }
+  await tx.done;
+  return remaining;
 }

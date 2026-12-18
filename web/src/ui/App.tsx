@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type React from "react";
-import { getStore } from "../data/index.ts";
+import { gateFor, getStore } from "../data/index.ts";
 import { archivedItems, boughtItems, ulid } from "../data/logic.ts";
 import { ListTab, QuickAdd } from "./Lists.tsx";
 import { ItemSheet, PurchaseSheet } from "./ItemSheet.tsx";
@@ -40,7 +40,42 @@ export default function App(): React.JSX.Element {
     };
   }, [state.lastMutationAt]);
 
-  if (state.signedOut) {
+  const gate = gateFor(state);
+
+  if (gate === "logout-pending") {
+    return (
+      <div className="gate">
+        <div className="card gate-card">
+          <h1>Basket</h1>
+          <p data-testid="logout-pending" role="status">
+            Sign-out is not finished. Your session is still active on the server until it reaches us
+            {state.online ? "." : ", which happens when you are back online."}
+          </p>
+          <button type="button" className="button primary" data-testid="retry-logout" onClick={() => void store.finishLogout()}>
+            Retry sign-out
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (gate === "check-failed") {
+    return (
+      <div className="gate">
+        <div className="card gate-card">
+          <h1>Basket</h1>
+          <p data-testid="check-failed" role="status">
+            Could not check whether sign-out is pending, so nothing is loaded yet.
+          </p>
+          <button type="button" className="button primary" data-testid="retry-check" onClick={() => void store.recheck()}>
+            Try again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (gate === "sign-in") {
     return (
       <div className="gate">
         <div className="card gate-card">

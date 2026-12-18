@@ -185,6 +185,39 @@ Single owner. OIDC authorization code with PKCE `S256` against Authelia; only
 in SQLite behind an opaque `HttpOnly`, `Secure`, `SameSite=Lax` cookie, as in
 family-tab.
 
+Sign-out purges the local snapshot and queue and records a pending sign-out
+marker in the same IndexedDB transaction, then calls `POST /auth/logout` (10
+second timeout, no redirects). Only a 204 confirms it; any other answer, a
+timeout or a network error leaves the marker in place. The purge itself is
+retried until it succeeds, so a failed purge never counts as signed out.
+Every local read checks the marker together with the snapshot, on startup,
+reconnect and when a tab becomes visible (even offline), so another tab's
+pending sign-out is found before anything is shown or fetched. The app then
+stays signed out, says sign-out is not finished, and retries on reconnect and
+from a button. Each sign-out has its own generation: a retry removes only the
+marker of the sign-out the server confirmed, never a newer one. Sign-in is
+offered again only once the server has confirmed and that marker is confirmed
+removed.
+
+A purge retry only runs if the local data still belongs to the sign-out that
+started it; a newer session's data and queued edits are left alone. A change
+that could only be kept in memory (a failed write) is first checked against the
+marker and generation, so a delayed response cannot show private lists past a
+pending sign-out.
+
+Persisted state that cannot be read or opened fails closed: the private lists
+are replaced by a Try again screen even if a snapshot is in memory, and sync
+is blocked until a read confirms the state. Coming back to a tab with no lists
+loaded resumes loading. While the check is blocked, an active sender stops
+instead of repeating a batch. A database connection that was terminated or that
+failed is dropped and reopened by the next attempt (Try again or Retry
+sign-out).
+
+Logout attempts from several tabs are serialized with a Web Lock (available in every current
+browser); without Web Locks only attempts within one tab are serialized, so
+two tabs could post logout at the same time. That is a known limit of old
+browsers, not worth an IndexedDB lock protocol.
+
 ### Offline
 
 The service worker caches the app shell only. The client keeps the last item
