@@ -145,7 +145,7 @@ auto-archived, because they come due again.
 
 ### Undo
 
-Undo is separate per actor: Claude's `undo` only sees MCP changes, and the
+Undo is separate per actor: the MCP `undo` only sees MCP changes, from any MCP client, and the
 PWA's undo only sees PWA changes. Neither can undo the other's last action.
 
 `undo` reverts the most recent MCP change if every row it touched still has the
@@ -233,7 +233,7 @@ replaces its snapshot with the server's.
 ### Agent access (MCP)
 
 Streamable HTTP at `/mcp`, enabled when `MCP_CLIENT_ID` is set. Bearer JWT
-access tokens from Authelia's `basket-mcp` client are verified for issuer,
+access tokens from the Authelia clients it lists are verified for issuer,
 audience, expiry, client and owner subject. Tools go through the same service
 layer as `/api/ops`. Details in [DEPLOYMENT_MCP.md](DEPLOYMENT_MCP.md). Tool schemas and wire
 shapes are in [API.md](API.md).

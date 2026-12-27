@@ -21,8 +21,8 @@ const instructions = "Keep titles short and generic (for example, Ethernet cable
 	"results also give integer kuruş in _minor fields. Dates are YYYY-MM-DD in the owner's time zone, defaulting " +
 	"to today. When additions report similar items, ask whether to replace the existing item (update or remove it), " +
 	"keep both (call again with allow_similar: true), or skip; never merge automatically. When remove_item or " +
-	"price_history returns candidates, ask which one. Undo only reverts Claude's own last change, never the app's. " +
-	"list_items defaults to open items."
+	"price_history returns candidates, ask which one. Undo only reverts the last change made through this " +
+	"connector, never the app's. list_items defaults to open items."
 
 // NewHandler returns a streamable HTTP handler, intended to be mounted behind bearer
 // authentication.
@@ -84,6 +84,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 			"requirements, units, brand preferences and links in notes. If similar open items exist, nothing is "+
 			"added and they are returned: ask the owner whether to replace the existing item (update or remove "+
 			"it), keep both (call again with allow_similar: true) or skip. Never merge items yourself.",
+		false,
 		addSchema,
 		svc.AddItem,
 	)
@@ -93,6 +94,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 		"Add several items at once (1-50), with the same fields and rules as add_item. Each result reports "+
 			"the added item or the similar open items; for each similar result ask the owner whether to replace, "+
 			"keep both (allow_similar: true) or skip.",
+		false,
 		schema(
 			map[string]any{
 				"items": map[string]any{
@@ -110,6 +112,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 		server,
 		"list_items",
 		"List items with due dates and last purchase. Defaults to open items on both lists, shopping first.",
+		true,
 		schema(
 			map[string]any{
 				"list":   enum("shopping", "wishlist"),
@@ -127,6 +130,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 		server,
 		"get_item",
 		"Get an item and its purchase history, newest first.",
+		true,
 		idSchema,
 		svc.GetItem,
 	)
@@ -136,6 +140,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 		"Change an item. Send only the fields to change; null clears notes, target_price or recurring_days. "+
 			"Keep titles short and put details in notes. Moving an item to the wishlist clears recurring_days; "+
 			"wishlist items cannot recur.",
+		false,
 		schema(
 			map[string]any{
 				"id":             typ("string"),
@@ -161,6 +166,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 		"remove_item",
 		"Delete an item and its purchases, by id or by query (exactly one). A query matching several items "+
 			"removes nothing and returns candidates: ask the owner which one. Use undo to restore.",
+		false,
 		find,
 		svc.RemoveItem,
 	)
@@ -169,6 +175,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 		"mark_bought",
 		"Mark an item bought and log a purchase. Price (Turkish lira, e.g. \"189,90\"), store, date "+
 			"(YYYY-MM-DD, default today) and quantity (default the item's) are optional.",
+		false,
 		schema(
 			map[string]any{
 				"id":       typ("string"),
@@ -187,6 +194,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 		server,
 		"reopen_item",
 		"Put a bought or archived item back on its open list, e.g. a recurring item that is due again.",
+		false,
 		idSchema,
 		svc.ReopenItem,
 	)
@@ -195,6 +203,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 		"price_history",
 		"Purchase history of one item, newest first, with the average price (purchases without a price are "+
 			"skipped). A query matching several items returns candidates: ask the owner which one.",
+		true,
 		find,
 		svc.PriceHistory,
 	)
@@ -202,6 +211,7 @@ func NewServer(svc *basket.Service) *sdk.Server {
 		server,
 		"due_items",
 		"Recurring shopping items that are due again by today plus within_days.",
+		true,
 		schema(
 			map[string]any{
 				"within_days": desc(typ("integer"), "0-365, default 0 (due today or earlier)."),
@@ -212,8 +222,9 @@ func NewServer(svc *basket.Service) *sdk.Server {
 	register(
 		server,
 		"undo",
-		"Revert Claude's own last change (never a change made in the app). Refuses when the item has changed "+
-			"since. Undo is logged too, so a second undo re-applies the change.",
+		"Revert the last change made through this connector (never a change made in the app). Refuses when the item "+
+			"has changed since. Undo is logged too, so a second undo re-applies the change.",
+		false,
 		schema(map[string]any{}),
 		func(ctx context.Context, _ struct{}) (basket.UndoOutput, error) {
 			return svc.Undo(ctx, basket.ActorMCP)
@@ -247,11 +258,15 @@ func schema(props map[string]any, required ...string) map[string]any {
 func register[Input, Output any](
 	server *sdk.Server,
 	name, description string,
+	readOnly bool,
 	input map[string]any,
 	fn func(context.Context, Input) (Output, error),
 ) {
 	server.AddTool(
-		&sdk.Tool{Name: name, Description: description, InputSchema: input},
+		&sdk.Tool{
+			Name: name, Description: description, InputSchema: input,
+			Annotations: &sdk.ToolAnnotations{ReadOnlyHint: readOnly, OpenWorldHint: new(false)},
+		},
 		func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 			var in Input
 

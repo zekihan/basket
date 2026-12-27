@@ -77,7 +77,8 @@ func run() error {
 		ClientID:          cfg.OIDCClientID,
 		ClientSecret:      cfg.OIDCClientSecret,
 		OwnerSubject:      cfg.OwnerSubject,
-		MCPClientID:       cfg.MCPClientID,
+		MCPClientID:       "",
+		MCPClientIDs:      cfg.MCPClientIDs,
 		MCPAudience:       cfg.MCPAudience,
 		CookieInsecure:    cfg.CookieInsecure,
 	}, st.DB())

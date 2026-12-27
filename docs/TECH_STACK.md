@@ -47,7 +47,7 @@ after each send.
 | `OIDC_CLIENT_ID` | required | PWA client |
 | `OIDC_CLIENT_SECRET` | empty | If the client is confidential |
 | `OWNER_SUBJECT` | required | `sub` of the only identity allowed in |
-| `MCP_CLIENT_ID` | empty | Client whose access tokens may call `/mcp`; MCP disabled when empty |
+| `MCP_CLIENT_ID` | empty | Comma-separated clients whose access tokens may call `/mcp`; MCP disabled when empty |
 | `MCP_AUDIENCE` | `PUBLIC_URL` + `/mcp` | Required `aud` of MCP tokens |
 | `TIME_ZONE` | `Europe/Istanbul` | Default for "today" and due dates |
 | `LISTEN_ADDR` | `:8080` | HTTP listener |

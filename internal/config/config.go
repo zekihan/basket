@@ -37,14 +37,14 @@ type Config struct {
 	// OwnerSubject is the `sub` of the only identity allowed in; the issuer
 	// must equal OIDCIssuer.
 	OwnerSubject string `env:"OWNER_SUBJECT, required"`
-	// MCPClientID is the OAuth client whose access tokens may call /mcp. MCP is
-	// disabled when empty.
-	MCPClientID string `env:"MCP_CLIENT_ID"`
 	// MCPAudience is the resource identifier access tokens must be issued for.
 	// Defaults to PublicURL + "/mcp".
-	MCPAudience string     `env:"MCP_AUDIENCE"`
-	TimeZone    string     `env:"TIME_ZONE, default=Europe/Istanbul"`
-	LogLevel    slog.Level `env:"LOG_LEVEL, default=INFO"`
+	MCPAudience string `env:"MCP_AUDIENCE"`
+	TimeZone    string `env:"TIME_ZONE, default=Europe/Istanbul"`
+	// MCPClientIDs are the comma-separated OAuth clients whose access tokens may
+	// call /mcp. MCP is disabled when empty.
+	MCPClientIDs []string   `env:"MCP_CLIENT_ID"`
+	LogLevel     slog.Level `env:"LOG_LEVEL, default=INFO"`
 	// BackupInterval is how often the database is copied to BackupDir.
 	BackupInterval time.Duration `env:"BACKUP_INTERVAL, default=6h"`
 	// BackupKeep is how many backup files to keep.
@@ -81,7 +81,7 @@ func load(ctx context.Context, lookuper envconfig.Lookuper) (*Config, error) {
 		cfg.MCPAudience = strings.TrimRight(cfg.PublicURL, "/") + "/mcp"
 	}
 
-	if cfg.MCPClientID != "" {
+	if len(cfg.MCPClientIDs) > 0 {
 		err = validateAudience(cfg.MCPAudience, cfg.CookieInsecure)
 		if err != nil {
 			return nil, fmt.Errorf("load config: %w", err)

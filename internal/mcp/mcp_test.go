@@ -46,6 +46,8 @@ func TestTools(t *testing.T) {
 		t.Fatalf("got %d tools", len(list.Tools))
 	}
 
+	checkAnnotations(t, list.Tools)
+
 	for _, tool := range list.Tools {
 		if tool.Description == "" {
 			t.Fatalf("missing description: %s", tool.Name)
@@ -87,5 +89,20 @@ func TestTools(t *testing.T) {
 	)
 	if !bad.IsError {
 		t.Fatalf("expected error: %+v", bad)
+	}
+}
+
+func checkAnnotations(t *testing.T, tools []*sdk.Tool) {
+	t.Helper()
+
+	readOnly := map[string]bool{
+		"list_items": true, "get_item": true, "price_history": true, "due_items": true,
+	}
+
+	for _, tool := range tools {
+		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint != readOnly[tool.Name] {
+			t.Errorf("%s annotations = %+v, want read-only %v",
+				tool.Name, tool.Annotations, readOnly[tool.Name])
+		}
 	}
 }
