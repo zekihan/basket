@@ -7,7 +7,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/oklog/ulid/v2 v2.1.2
 	github.com/sethvargo/go-envconfig/v2 v2.0.0
-	github.com/zekihan/go-commons v1.5.0
+	github.com/zekihan/go-commons v1.6.0
 	golang.org/x/text v0.45.0
 )
 
