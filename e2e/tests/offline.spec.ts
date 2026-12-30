@@ -79,6 +79,44 @@ test("reloads queued changes offline and applies them exactly once after reconne
   expect(remoteAfter.purchases).toMatchObject([{ item_id: coffeeId, quantity: 1 }]);
 });
 
+test("an offline check-off keeps its local calendar day and the quantity shown at purchase", async ({ page, context, signIn }) => {
+  await signIn();
+  await quickAdd(page, "tea");
+  const row = itemRow(page, "tea");
+  await row.getByRole("button", { name: "tea", exact: true }).click();
+  const sheet = page.getByRole("dialog", { name: "tea" });
+  await sheet.getByLabel("Quantity").fill("2");
+  await sheet.getByLabel("Recurring days").fill("7");
+  await sheet.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(row).toContainText("×2");
+  const status = page.getByTestId("sync-status");
+  await expect(status).toHaveText("Synced");
+  const id = await row.getAttribute("data-item-id");
+  expect(id).toBeTruthy();
+  expect((await snapshot(page)).time_zone).toBe("Europe/Istanbul");
+
+  await context.setOffline(true);
+  await expect(status).toHaveText("Offline");
+  await page.clock.setFixedTime("2026-11-23T22:30:00Z");
+  await row.getByTestId("bought-button").click();
+  await page.getByRole("button", { name: "Skip" }).click();
+  await expect(status).toHaveText("Offline · 1 pending");
+
+  const update: Op = { op_id: "01ARZ3NDEKTSV4RRFFQ69G5FAZ", type: "update_item", id: id!, fields: { quantity: 5 } };
+  await expect(await page.request.post("/api/ops", {
+    headers: { "X-Basket-Request": "1" },
+    data: { ops: [update] },
+  })).toBeOK();
+  await page.clock.setFixedTime("2026-11-24T22:30:00Z");
+  await page.reload();
+  await expect(status).toHaveText("Offline · 1 pending");
+  await context.setOffline(false);
+  await expect(status).toHaveText("Synced");
+  const synced = await snapshot(page);
+  expect(synced.purchases).toMatchObject([{ item_id: id, date: "2026-11-24", quantity: 2 }]);
+  expect(synced.items).toMatchObject([{ id, quantity: 5, due_date: "2026-12-01" }]);
+});
+
 test("warns about memory-only changes until a local retry saves them offline", async ({ page, context, signIn }) => {
   await signIn();
   await expect(page.getByTestId("sync-status")).toHaveText("Synced");

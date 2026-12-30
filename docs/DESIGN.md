@@ -124,6 +124,8 @@ online only.
 
 `mark_bought` sets `status = bought` and logs a purchase. Price and store are
 optional; a purchase without them still records the date.
+The PWA queues the quantity shown and the calendar day in the owner's time
+zone at check-off, so later edits or a delayed sync cannot change the purchase.
 
 Only shopping items can recur. Setting `recurring_days` on a wishlist item is
 rejected, and moving a recurring item to the wishlist clears `recurring_days`.

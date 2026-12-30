@@ -12,6 +12,7 @@ import {
   linkify,
   openItems,
   parseTRYMinor,
+  purchaseDate,
   rebaseSnapshot,
   splitQuickAdd,
   ulid,
@@ -127,6 +128,14 @@ describe("parseTRYMinor", () => {
     assert.equal(parseTRYMinor(""), null);
     assert.equal(parseTRYMinor("abc"), null);
   });
+});
+
+test("purchase date uses the owner's current day even when the cached day is stale", () => {
+  const cached = snapshot([]);
+  const instant = Date.parse("2026-12-31T22:30:00Z");
+  assert.equal(purchaseDate(cached, instant), "2027-01-01");
+  assert.equal(purchaseDate({ ...cached, time_zone: "America/New_York" }, instant), "2026-12-31");
+  assert.equal(purchaseDate({ ...cached, time_zone: "Unknown/Zone" }, instant), cached.today);
 });
 
 describe("applyOp", () => {

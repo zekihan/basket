@@ -214,6 +214,19 @@ export function itemsForList(snapshot: Snapshot, list: ListName): Item[] {
   return openItems(snapshot, list);
 }
 
+export function purchaseDate(snapshot: Snapshot, now = Date.now()): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: snapshot.time_zone, year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(now);
+    const { year, month, day } = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    return `${year}-${month}-${day}`;
+  } catch {
+    // An older browser may not know the server's time zone yet.
+    return snapshot.today;
+  }
+}
+
 function nowIso(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 }

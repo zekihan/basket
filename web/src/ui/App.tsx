@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type React from "react";
 import { gateFor, getStore } from "../data/index.ts";
-import { archivedItems, boughtItems, ulid } from "../data/logic.ts";
+import { archivedItems, boughtItems, purchaseDate, ulid } from "../data/logic.ts";
 import { ListTab, QuickAdd } from "./Lists.tsx";
 import { ItemSheet, PurchaseSheet } from "./ItemSheet.tsx";
 import { Settings } from "./Settings.tsx";
@@ -98,8 +98,12 @@ export default function App(): React.JSX.Element {
   const undoTarget = snapshot?.can_undo && showUndo ? state.undoTarget : null;
 
   function handleBought(item: Item): void {
+    if (!snapshot) return;
     const purchaseId = ulid();
-    void store.enqueue({ op_id: ulid(), type: "mark_bought", id: item.id, purchase_id: purchaseId });
+    void store.enqueue({
+      op_id: ulid(), type: "mark_bought", id: item.id, purchase_id: purchaseId,
+      date: purchaseDate(snapshot), quantity: item.quantity,
+    });
     setPurchaseFor({ purchaseId, title: item.title });
   }
 
