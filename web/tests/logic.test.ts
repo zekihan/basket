@@ -120,6 +120,37 @@ describe("parseTRYMinor", () => {
     assert.equal(parseTRYMinor("1299.90"), 129990);
     assert.equal(parseTRYMinor("1299"), 129900);
   });
+  test("matches the server's grouped amounts and integer kuruş limit", () => {
+    assert.equal(parseTRYMinor("1.299"), 129900);
+    assert.equal(parseTRYMinor("1,299"), 129900);
+    assert.equal(parseTRYMinor("1,299.90"), 129990);
+    assert.equal(parseTRYMinor("12.345.678,9"), 1234567890);
+    assert.equal(parseTRYMinor("100,000,000.00"), 10000000000);
+    assert.equal(parseTRYMinor("\u0085 0,05\uFEFF"), 5);
+    for (const input of ["1.299.90", "1,00.00", "0,125", "1 299", "100.000.000,01", "1,9999", "1."]) {
+      assert.equal(parseTRYMinor(input), null, input);
+    }
+  });
+  test("projects grouped target and purchase prices in the same units as a server snapshot", () => {
+    const added = applyOp(snapshot([]), {
+      op_id: "01", type: "add_item", id: "item", fields: { title: "Tea", target_price: "1.299" },
+    });
+    assert.equal(added.items[0].target_price_minor, 129900);
+    assert.equal(added.items[0].target_price, "1.299,00");
+    const bought = rebaseSnapshot(added, [
+      { op_id: "02", type: "update_item", id: "item", fields: { target_price: "1,299.90" } },
+      { op_id: "03", type: "mark_bought", id: "item", purchase_id: "p1", price: "1,299" },
+    ]);
+    assert.equal(bought.items[0].target_price_minor, 129990);
+    assert.equal(bought.items[0].target_price, "1.299,90");
+    assert.equal(bought.purchases[0].price_minor, 129900);
+    assert.equal(bought.purchases[0].price, "1.299,00");
+    const updated = applyOp(bought, {
+      op_id: "04", type: "add_purchase_details", purchase_id: "p1", price: "1,299.90",
+    });
+    assert.equal(updated.purchases[0].price_minor, 129990);
+    assert.equal(updated.purchases[0].price, "1.299,90");
+  });
   test("round-trips through format", () => {
     assert.equal(formatTRYMinor(129990), "1.299,90");
     assert.equal(formatTRYMinor(null), null);

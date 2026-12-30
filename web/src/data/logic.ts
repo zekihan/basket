@@ -146,28 +146,17 @@ function cutTrailingPunctuation(value: string): number {
 }
 
 export function parseTRYMinor(input: string): number | null {
-  const s = input.trim().replace(/\s+/g, "");
-  if (s.length === 0) return null;
-  if (!/^[0-9.,]+$/.test(s)) return null;
-  const hasComma = s.includes(",");
-  const hasDot = s.includes(".");
-  let minor: string;
-  if (hasComma && hasDot) {
-    if (s.lastIndexOf(",") > s.lastIndexOf(".")) {
-      const normalized = s.replace(/\./g, "").replace(",", ".");
-      const num = Number(normalized);
-      if (!Number.isFinite(num) || num < 0) return null;
-      return Math.round(num * 100);
-    }
-    minor = s.replace(/\./g, "");
-  } else if (hasComma) {
-    minor = s.replace(",", ".");
-  } else {
-    minor = s;
+  // As in internal/basket/amount.go, three digits after a separator form a group.
+  const text = input.replaceAll("\u0085", " ").trim();
+  const fraction = /([.,])(\d{1,2})$/.exec(text);
+  let whole = fraction ? text.slice(0, fraction.index) : text;
+  if (!/^\d+$/.test(whole)) {
+    const grouped = /^[1-9]\d{0,2}([.,])\d{3}(?:\1\d{3})*$/.exec(whole);
+    if (!grouped || grouped[1] === fraction?.[1]) return null;
+    whole = whole.replaceAll(grouped[1], "");
   }
-  const num = Number(minor);
-  if (!Number.isFinite(num) || num < 0) return null;
-  return Math.round(num * 100);
+  const minor = Number(whole + (fraction?.[2] ?? "").padEnd(2, "0"));
+  return minor <= 10_000_000_000 ? minor : null;
 }
 
 export function formatTRYMinor(minor: number | null): string | null {
@@ -178,6 +167,11 @@ export function formatTRYMinor(minor: number | null): string | null {
   const frac = abs % 100;
   const grouped = String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
   return `${sign}${grouped},${String(frac).padStart(2, "0")}`;
+}
+
+function projectedAmount(input: string | null) {
+  const minor = input === null ? null : parseTRYMinor(input);
+  return { text: formatTRYMinor(minor) ?? input, minor };
 }
 
 function sortItemsByCreated(items: Item[]): Item[] {
@@ -284,13 +278,12 @@ export function applyOp(snapshot: Snapshot, op: Op): Snapshot {
     case "add_item": {
       if (next.items.some(item => item.id === op.id)) return next;
       const fields = op.fields;
-      const targetPrice = fields.target_price ?? null;
-      const targetMinor = targetPrice === null ? null : parseTRYMinor(targetPrice);
+      const target = projectedAmount(fields.target_price ?? null);
       const item = baseItem(op.id, fields.list ?? "shopping", fields.title, {
         quantity: fields.quantity ?? 1,
         notes: fields.notes ?? "",
-        target_price: targetPrice,
-        target_price_minor: targetMinor,
+        target_price: target.text,
+        target_price_minor: target.minor,
         recurring_days: fields.recurring_days ?? null,
       });
       next.items = sortItemsByCreated([item, ...next.items]);
@@ -305,8 +298,9 @@ export function applyOp(snapshot: Snapshot, op: Op): Snapshot {
       if (fields.quantity !== undefined) item.quantity = fields.quantity;
       if (fields.notes !== undefined) item.notes = fields.notes;
       if (fields.target_price !== undefined) {
-        item.target_price = fields.target_price;
-        item.target_price_minor = fields.target_price === null ? null : parseTRYMinor(fields.target_price);
+        const target = projectedAmount(fields.target_price);
+        item.target_price = target.text;
+        item.target_price_minor = target.minor;
       }
       if (fields.recurring_days !== undefined) item.recurring_days = fields.recurring_days;
       if (item.list === "wishlist") item.recurring_days = null;
@@ -327,13 +321,13 @@ export function applyOp(snapshot: Snapshot, op: Op): Snapshot {
       item.version += 1;
       item.updated_at = nowIso();
       const date = op.date ?? next.today;
-      const price = op.price ?? null;
+      const price = projectedAmount(op.price ?? null);
       const purchase: Purchase = {
         id: op.purchase_id,
         item_id: op.id,
         date,
-        price,
-        price_minor: price === null ? null : parseTRYMinor(price),
+        price: price.text,
+        price_minor: price.minor,
         quantity: op.quantity ?? item.quantity,
         store: op.store ?? null,
         created_at: nowIso(),
@@ -346,8 +340,9 @@ export function applyOp(snapshot: Snapshot, op: Op): Snapshot {
       const purchase = next.purchases.find(p => p.id === op.purchase_id);
       if (!purchase) return next;
       if (op.price !== undefined) {
-        purchase.price = op.price;
-        purchase.price_minor = op.price === null ? null : parseTRYMinor(op.price);
+        const price = projectedAmount(op.price);
+        purchase.price = price.text;
+        purchase.price_minor = price.minor;
       }
       if (op.store !== undefined) purchase.store = op.store;
       return next;
