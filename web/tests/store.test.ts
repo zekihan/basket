@@ -201,6 +201,95 @@ test("reapplies edits queued during a reconnect refresh before sending them in o
   assert.deepEqual(tab.store.getState().snapshot, committed);
 });
 
+for (const expired of [false, true]) {
+  test(`an unconfirmed operation is retried only through day 30 (expired: ${expired})`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const day = 24 * 60 * 60 * 1000;
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const original = offlineTab();
+    await original.store.startup();
+    await original.store.enqueue(first);
+    const sent: Op[][] = [];
+    let remote = emptySnapshot();
+    t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+      if (url === "/api/snapshot") return Response.json(remote);
+      const { ops } = JSON.parse(String(options.body)) as { ops: Op[] };
+      sent.push(ops);
+      if (sent.length <= 2) throw new TypeError("response lost after commit");
+      for (const op of ops) remote = applyOp(remote, op);
+      return Response.json({ snapshot: remote, results: ops.map(op => ({ op_id: op.op_id, ok: true })) });
+    });
+
+    // First submission is always allowed, even after a long offline period.
+    now += 40 * day;
+    await original.reconnect();
+    now += 20 * day;
+    await original.store.sendQueue();
+    assert.deepEqual(sent, [[first], [first]]);
+    original.events.dispatchEvent(new Event("offline"));
+    await original.store.enqueue(second);
+
+    // Another client removed the first item after its add was committed.
+    // Reloading and retrying must not restart the receipt lifetime.
+    now += 10 * day + (expired ? 1000 : 0);
+    const reopened = offlineTab();
+    await reopened.store.startup();
+    await reopened.reconnect();
+    assert.deepEqual(sent[2], expired ? [second] : [first, second]);
+    assert.deepEqual(reopened.store.getState().queue, []);
+    if (expired) {
+      assert.deepEqual(items(reopened.store), ["filters"]);
+      assert.match(reopened.store.getState().toasts[0].message, /30 days/);
+    }
+  });
+}
+
+test("keeps expired attempts until a fresh snapshot can replace the projection", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const tab = offlineTab();
+  await tab.store.startup();
+  await tab.store.enqueue(first);
+  let restored = false;
+  const fetch = t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (!restored) throw new TypeError("connection lost");
+    assert.equal(url, "/api/snapshot");
+    return Response.json(serverSnapshot);
+  });
+  await tab.reconnect();
+  now += 31 * 24 * 60 * 60 * 1000;
+  await tab.store.sendQueue();
+  assert.deepEqual(tab.store.getState().queue, [first]);
+  assert.deepEqual(items(tab.store), ["coffee"]);
+  restored = true;
+  await tab.store.sendQueue();
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), ["/api/ops", "/api/snapshot", "/api/snapshot"]);
+  assert.deepEqual(tab.store.getState().queue, []);
+  assert.deepEqual(items(tab.store), ["tea"]);
+  assert.equal(tab.store.getState().undoTarget, null);
+});
+
+test("does not post a durable edit when recording the attempt failed", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tab = offlineTab();
+  await tab.store.startup();
+  await tab.store.enqueue(first);
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    snapshot: applyOp(serverSnapshot, first), results: [{ op_id: first.op_id, ok: true }],
+  }));
+  await tab.reconnect();
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(tab.store.getState().queue, [first]);
+  failing = false;
+  await tab.store.sendQueue();
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(tab.store.getState().queue, []);
+});
+
 for (const [description, failedWrites] of [
   ["sends an operation kept in memory before the next persisted operation", 1],
   ["sends two operations in order when both persist", 0],

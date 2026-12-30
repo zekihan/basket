@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import "fake-indexeddb/auto";
 import { openDB } from "idb";
-import { clearLocal, openBasketDB, readLocal, writeLocal } from "../src/data/db.ts";
+import { clearLocal, openBasketDB, prepareBatch, readLocal, writeLocal } from "../src/data/db.ts";
 import { applyOp } from "../src/data/logic.ts";
 import type { Op, Snapshot } from "../src/types.ts";
 
@@ -70,5 +70,19 @@ describe("basket db", () => {
     assert.deepEqual(await readLocal(db), { snapshot: null, queue: [], generation: generation + 1, operationRevision: 0 });
     db.close();
     other.close();
+  });
+
+  test("a stale sender cannot start the retry window for unsent edits", async () => {
+    const db = await openBasketDB();
+    await clearLocal(db);
+    const edit: Op = { op_id: "edit", type: "add_item", id: "tea", fields: { title: "Tea" } };
+    const { generation } = await writeLocal(db, { op: edit });
+    assert.equal(await prepareBatch(db, ["edit"], generation - 1, 100), null);
+    assert.equal(await prepareBatch(db, ["edit", "already-synced"], generation, 100), null);
+    assert.equal((await db.get("queue", "edit"))?.firstAttempt, undefined);
+    assert.deepEqual(await prepareBatch(db, ["edit"], generation, 200), []);
+    assert.deepEqual(await prepareBatch(db, ["edit"], generation, 300), []);
+    assert.equal((await db.get("queue", "edit"))?.firstAttempt, 200);
+    db.close();
   });
 });

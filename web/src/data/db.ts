@@ -6,7 +6,7 @@ import { emptySnapshot, rebaseSnapshot } from "./logic.ts";
 export interface BasketDBSchema extends DBSchema {
   meta: { key: string; value: { generation?: number; operationRevision?: number; pendingLogout?: boolean } };
   snapshot: { key: string; value: Snapshot };
-  queue: { key: string; value: { op: Op; seq: number } };
+  queue: { key: string; value: { op: Op; seq: number; firstAttempt?: number } };
 }
 
 export type BasketDB = IDBPDatabase<BasketDBSchema>;
@@ -21,12 +21,13 @@ export interface LocalState {
 }
 
 export type LocalChange =
-  | { op: Op; precedingOps?: readonly Op[]; fallbackSnapshot?: Snapshot }
+  | { op: Op; precedingOps?: readonly Op[]; fallbackSnapshot?: Snapshot; attempts?: WeakMap<Op, number> }
   | { snapshot: Snapshot; acked?: string[]; hasVolatileAck?: boolean; expectedOperationRevision?: number };
 
 const NAME = "basket";
 const KEY = "state";
 const STORES = ["meta", "snapshot", "queue"] as const;
+export const RECEIPT_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 export function openBasketDB(onClose?: () => void): Promise<BasketDB> {
   // Version 1 tabs replace the entire queue. Close those connections on upgrade.
@@ -98,7 +99,7 @@ async function updateTransaction(
       let seq = entries.at(-1)?.seq ?? 0;
       for (const op of [...(change.precedingOps ?? []), change.op]) {
         if (queuedIds.has(op.op_id)) continue;
-        await queueStore.add({ op, seq: ++seq });
+        await queueStore.add({ op, seq: ++seq, firstAttempt: change.attempts?.get(op) });
         queuedIds.add(op.op_id);
         additions.push(op);
         queue.push(op);
@@ -130,6 +131,34 @@ async function updateTransaction(
     }
   }
   return { snapshot, queue, generation, operationRevision };
+}
+
+/**
+ * Record the first attempt before posting. Return null for a stale batch.
+ * If any receipts expired, reconcile them before starting other edits.
+ */
+export async function prepareBatch(db: BasketDB, ids: string[], generation: number, now: number): Promise<string[] | null> {
+  const tx = db.transaction(["meta", "queue"], "readwrite");
+  async function record() {
+    const queue = tx.objectStore("queue");
+    const [meta, entries] = await Promise.all([
+      tx.objectStore("meta").get(KEY),
+      Promise.all(ids.map(id => queue.get(id))),
+    ]);
+    if (meta?.pendingLogout || (meta?.generation ?? 0) !== generation) return null;
+    const expired: string[] = [];
+    for (const entry of entries) {
+      if (!entry) return null;
+      if (entry.firstAttempt !== undefined && now - entry.firstAttempt > RECEIPT_WINDOW_MS) expired.push(entry.op.op_id);
+    }
+    if (expired.length === 0) {
+      await Promise.all(entries.map(entry =>
+        entry && entry.firstAttempt === undefined ? queue.put({ ...entry, firstAttempt: now }) : undefined));
+    }
+    return expired;
+  }
+  const [expired] = await Promise.all([record(), tx.done]);
+  return expired;
 }
 
 /**

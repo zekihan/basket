@@ -1,5 +1,5 @@
 import { ApiError, downloadExport, getSnapshot, getSimilar, postLogout, postOps } from "./api.ts";
-import { clearLocal, finishPendingLogout, openBasketDB, readLocal, readPendingLogout, writeLocal } from "./db.ts";
+import { clearLocal, finishPendingLogout, openBasketDB, prepareBatch, readLocal, readPendingLogout, RECEIPT_WINDOW_MS, writeLocal } from "./db.ts";
 import { batchOps, emptySnapshot, filterAckedOps, rebaseSnapshot, ulid } from "./logic.ts";
 import type { BasketDB, LocalChange, LocalState } from "./db.ts";
 import type { Item, Op, Snapshot } from "../types.ts";
@@ -43,6 +43,7 @@ export class Store {
   private lastToastId = 0;
   private generation: number | undefined;
   private volatileQueue: Op[] = [];
+  private volatileAttempts = new WeakMap<Op, number>();
   private memorySnapshot: Snapshot | undefined;
   private storageTimer: ReturnType<typeof setTimeout> | null = null;
   private storageBackoffMs = 1000;
@@ -159,7 +160,10 @@ export class Store {
       this.volatileQueue = filterAckedOps(this.volatileQueue, acked);
       change = { ...change, hasVolatileAck };
     }
-    if (change && "op" in change) change.fallbackSnapshot = this.memorySnapshot;
+    if (change && "op" in change) {
+      change.fallbackSnapshot = this.memorySnapshot;
+      change.attempts = this.volatileAttempts;
+    }
     const generation = this.generation;
     let local: LocalState | null = null;
     let db: BasketDB;
@@ -250,10 +254,11 @@ export class Store {
     this.setState({ online: false });
   }
 
-  pushToast(message: string): void {
+  pushToast(message: string, persistent = false): void {
     this.lastToastId += 1;
     const id = `t${this.lastToastId}`;
     this.setState({ toasts: [...this.state.toasts, { id, message }] });
+    if (persistent) return;
     setTimeout(() => {
       this.setState({ toasts: this.state.toasts.filter(t => t.id !== id) });
     }, 4000);
@@ -272,6 +277,24 @@ export class Store {
     void this.sendQueue();
   }
 
+  private async expiredAttempts(batch: Op[]): Promise<string[] | null> {
+    const now = Date.now();
+    const durable: string[] = [];
+    const expired: string[] = [];
+    for (const op of batch) {
+      if (!this.volatileQueue.includes(op)) {
+        durable.push(op.op_id);
+        continue;
+      }
+      const first = this.volatileAttempts.get(op);
+      if (first === undefined) this.volatileAttempts.set(op, now);
+      else if (now - first > RECEIPT_WINDOW_MS) expired.push(op.op_id);
+    }
+    if (expired.length > 0 || durable.length === 0) return expired;
+    if (this.generation === undefined) return null;
+    return prepareBatch(await this.db(), durable, this.generation, now);
+  }
+
   private async syncQueue(refresh: boolean): Promise<void> {
     if (this.state.signedOut || !this.state.online) return;
     const local = await this.updateLocal();
@@ -283,6 +306,20 @@ export class Store {
     }
     while (!this.state.signedOut && !this.state.syncBlocked && this.state.online && this.state.queue.length > 0) {
       const [batch] = batchOps(this.state.queue, BATCH);
+      const expired = await this.expiredAttempts(batch);
+      if (this.state.signedOut || this.state.syncBlocked || !this.state.online) return;
+      if (!expired) {
+        await this.updateLocal();
+        continue;
+      }
+      if (expired.length > 0) {
+        const snapshot = await getSnapshot();
+        await this.updateLocal({ snapshot, acked: expired });
+        if (this.state.signedOut || this.state.syncBlocked) return;
+        if (this.state.undoTarget && expired.includes(this.state.undoTarget)) this.setState({ undoTarget: null });
+        this.pushToast("Some edits were first sent over 30 days ago. Check your lists and re-enter any missing changes.", true);
+        continue;
+      }
       const response = await postOps(batch);
       if (this.state.signedOut) return;
       const acked = response.results.map(result => result.op_id);

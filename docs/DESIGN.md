@@ -227,11 +227,17 @@ browsers, not worth an IndexedDB lock protocol.
 The service worker caches the app shell only. The client keeps the last item
 and purchase snapshot in IndexedDB and renders from it. Mutations are queued as
 operations with a client-generated `op_id`, applied optimistically, and sent in
-order with `POST /api/ops`. The server records applied `op_id`s, so a resend is
-a no-op. Conflicts resolve per field, last write wins by server arrival; a
+order with `POST /api/ops`. The server records results for 30 days, so a
+resend in that window changes nothing. Conflicts resolve per field, last write wins by server arrival; a
 delete wins over any edit of the same item, earlier or later. There is no
 conflict UI. After every send the client
 replaces its snapshot with the server's.
+
+The PWA records the first send attempt in the queue. An edit that has never
+been sent can wait offline indefinitely. After 30 days an unconfirmed attempt
+could repeat an edit or recreate a deleted item. The PWA refreshes the
+snapshot, retires those attempts, and keeps a warning visible until dismissed
+so the owner can check for missing changes. It keeps the queue if refresh fails.
 
 If IndexedDB cannot save an edit, the tab warns that closing it can lose
 changes and retries storage even offline. A failed session check keeps the

@@ -70,10 +70,12 @@ interface Me { subject: string; name: string | null; email: string | null; }
 ## Operations (`POST /api/ops`)
 
 Request: `{"ops": Op[]}` with at most 200 ops. Ops are applied in order, each in
-its own transaction. The server records every `op_id` it has applied together
-with its result; a resent `op_id` returns the stored result with
-`duplicate: true` and changes nothing. A failed op is recorded too, so a resend
-never applies it later. Every op from `/api/ops` is logged with actor `pwa`.
+its own transaction. The server retains each `op_id` and its successful or
+failed result for 30 days from processing. A resend within that window
+returns the stored result with `duplicate: true` and changes nothing. Retries
+do not extend the window. After expiry the same ID can be applied as a new
+operation. Clients must stop retrying and refresh the snapshot if the first
+attempt was more than 30 days ago. Every op from `/api/ops` has actor `pwa`.
 
 ```ts
 type AmountInput = string | null; // null clears
