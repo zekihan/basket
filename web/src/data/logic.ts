@@ -2,6 +2,7 @@ import type { Item, ListName, Op, Purchase, Snapshot } from "../types.ts";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/;
+const ARCHIVE_DAYS = 30;
 
 function encodeUlidTime(time: number): string {
   let out = "";
@@ -257,6 +258,9 @@ function cloneSnapshot(snapshot: Snapshot): Snapshot {
 
 function updateRecurrence(item: Item, today: string): void {
   const { last_purchase_date: last, recurring_days: days } = item;
+  if (item.status === "bought" && days === null && last && addDays(last, ARCHIVE_DAYS) < today) {
+    item.status = "archived";
+  }
   item.due_date = last && days !== null && Number.isInteger(days) && days >= 1 && days <= 730
     ? addDays(last, days)
     : null;

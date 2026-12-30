@@ -313,6 +313,15 @@ func TestRecurrenceOnDerivedArchiveComesDue(t *testing.T) {
 		*got.DueDate != "2026-12-01" {
 		t.Fatalf("item = %+v", got)
 	}
+
+	mustApply(t, fx.svc, opFromJSON(t, fmt.Sprintf(
+		`{"type":"update_item","id":%q,"fields":{"recurring_days":null}}`, item.ID,
+	)))
+
+	got = toolGet(t, fx.svc, item.ID).Item
+	if got.Status != StatusArchived || got.Due || got.DueDate != nil {
+		t.Fatalf("cleared recurrence = %+v", got)
+	}
 }
 
 func TestRecurrenceAndTimeZone(t *testing.T) {

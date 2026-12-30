@@ -341,6 +341,33 @@ for (const [mode, apply] of [
       assert.deepEqual(dueAgainItems(cleared), []);
     });
 
+    test("auto-archives only after 30 days when recurrence is removed", () => {
+      for (const [last, status] of [["2026-10-24", "archived"], ["2026-10-25", "bought"]] as const) {
+        const s = boughtMilk(["p1", last]);
+        s.items[0] = { ...recurringMilk, last_purchase_date: last };
+        for (const fields of [{ recurring_days: null }, { list: "wishlist" }] as const) {
+          const next = apply(s, [{ op_id: "01", type: "update_item", id: "milk", fields }]);
+          assert.equal(next.items[0].status, status);
+          assert.equal(next.items[0].due_date, null);
+          assert.deepEqual(dueAgainItems(next), []);
+        }
+        const stillRecurring = apply(s, [{ op_id: "01", type: "update_item", id: "milk", fields: { notes: "note" } }]);
+        assert.equal(stillRecurring.items[0].status, "bought");
+        assert.equal(stillRecurring.items[0].due, true);
+      }
+    });
+
+    test("auto-archives when removing the newest purchase exposes an older purchase", () => {
+      const s = boughtMilk(["p1", "2026-11-01"], ["p2", "2026-10-24"]);
+      const next = apply(s, [
+        { op_id: "01", type: "update_item", id: "milk", fields: { recurring_days: null } },
+        { op_id: "02", type: "delete_purchase", purchase_id: "p1" },
+      ]);
+      assert.equal(next.items[0].last_purchase_date, "2026-10-24");
+      assert.deepEqual(boughtItems(next), []);
+      assert.deepEqual(archivedItems(next).map(it => it.id), ["milk"]);
+    });
+
     test("mark_bought uses the latest calendar date even when a new purchase is backdated", () => {
       const next = apply(snapshot([item({ id: "milk", recurring_days: 7 })]), [
         { op_id: "01", type: "mark_bought", id: "milk", purchase_id: "p1", date: "2024-02-24" },
