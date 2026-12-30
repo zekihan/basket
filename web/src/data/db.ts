@@ -20,9 +20,16 @@ export interface LocalState {
   pendingLogout?: true;
 }
 
+export interface SnapshotChange {
+  snapshot: Snapshot;
+  acked?: string[];
+  hasVolatileAck?: boolean;
+  expectedOperationRevision?: number;
+}
+
 export type LocalChange =
-  | { op: Op; precedingOps?: readonly Op[]; fallbackSnapshot?: Snapshot; attempts?: WeakMap<Op, number> }
-  | { snapshot: Snapshot; acked?: string[]; hasVolatileAck?: boolean; expectedOperationRevision?: number };
+  | { op: Op; precedingOps?: readonly Op[]; pendingSnapshot?: SnapshotChange; attempts?: WeakMap<Op, number> }
+  | SnapshotChange;
 
 const NAME = "basket";
 const KEY = "state";
@@ -70,6 +77,17 @@ async function transactLocal(db: BasketDB, change?: LocalChange, expectedGenerat
   }
 }
 
+// Use the same acceptance rules for failed writes held in memory and for durable snapshots.
+export function projectSnapshot(queue: Op[], revision: number, change: SnapshotChange) {
+  if (change.expectedOperationRevision !== undefined && change.expectedOperationRevision !== revision) return null;
+  const acked = new Set(change.acked);
+  const acknowledged = queue.filter(op => acked.has(op.op_id));
+  // A second sender may already have committed the batch in browsers without Web Locks.
+  if (change.acked && acknowledged.length === 0 && !change.hasVolatileAck) return null;
+  const remaining = queue.filter(op => !acked.has(op.op_id));
+  return { acknowledged, queue: remaining, snapshot: rebaseSnapshot(change.snapshot, remaining) };
+}
+
 async function updateTransaction(
   tx: IDBPTransaction<BasketDBSchema, typeof STORES, "readonly"> | IDBPTransaction<BasketDBSchema, typeof STORES, "readwrite">,
   change?: LocalChange,
@@ -93,6 +111,17 @@ async function updateTransaction(
   if (tx.mode === "readwrite" && change && (expectedGeneration === undefined || expectedGeneration === generation)) {
     const queueStore = tx.objectStore("queue");
     const snapshotStore = tx.objectStore("snapshot");
+    const received = "op" in change ? change.pendingSnapshot : change;
+    const projected = received && projectSnapshot(queue, operationRevision, received);
+    if (projected) {
+      queue = projected.queue;
+      snapshot = projected.snapshot;
+      // A delayed retry must yield to a newer download or acknowledgement from another tab.
+      operationRevision += 1;
+      await tx.objectStore("meta").put({ ...meta, generation, operationRevision }, KEY);
+      await Promise.all(projected.acknowledged.map(op => queueStore.delete(op.op_id)));
+    }
+    let saveSnapshot = !!projected;
     if ("op" in change) {
       const queuedIds = new Set(queue.map(op => op.op_id));
       const additions: Op[] = [];
@@ -105,30 +134,11 @@ async function updateTransaction(
         queue.push(op);
       }
       if (additions.length > 0) {
-        snapshot = rebaseSnapshot(snapshot ?? change.fallbackSnapshot ?? emptySnapshot(), additions);
-        await snapshotStore.put(snapshot, KEY);
-      }
-    } else {
-      const acked = new Set(change.acked);
-      const acknowledged = queue.filter(op => acked.has(op.op_id));
-      // Another sender can have committed the whole batch in browsers without Web Locks.
-      // A refresh must also yield to operation responses committed while it was in flight.
-      const acceptSnapshot = change.acked
-        ? acknowledged.length > 0 || change.hasVolatileAck
-        : (change.expectedOperationRevision ?? operationRevision) === operationRevision;
-      if (acceptSnapshot) {
-        queue = queue.filter(op => !acked.has(op.op_id));
-        snapshot = rebaseSnapshot(change.snapshot, queue);
-        if (change.acked) {
-          operationRevision += 1;
-          await tx.objectStore("meta").put({ ...meta, generation, operationRevision }, KEY);
-        }
-        await Promise.all([
-          ...acknowledged.map(op => queueStore.delete(op.op_id)),
-          snapshotStore.put(snapshot, KEY),
-        ]);
+        snapshot = rebaseSnapshot(snapshot ?? emptySnapshot(), additions);
+        saveSnapshot = true;
       }
     }
+    if (saveSnapshot && snapshot) await snapshotStore.put(snapshot, KEY);
   }
   return { snapshot, queue, generation, operationRevision };
 }

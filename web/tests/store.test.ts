@@ -118,6 +118,75 @@ test("retries an offline purchase against a snapshot that could only be loaded i
   assert.equal(reload.store.getState().snapshot?.purchases.length, 1);
 });
 
+test("a recovered storage write keeps the latest downloaded list over an older cache", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const db = await openBasketDB();
+  await writeLocal(db, { snapshot: applyOp(emptySnapshot(), first) });
+  db.close();
+  const tab = offlineTab();
+  await tab.store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  t.mock.method(globalThis, "fetch", async () => Response.json(serverSnapshot));
+  await tab.reconnect();
+  tab.events.dispatchEvent(new Event("offline"));
+  assert.deepEqual(items(tab.store), ["tea"]);
+  const buy: Op = { type: "mark_bought", op_id: second.op_id, id: "tea", purchase_id: "sale" };
+  await tab.store.enqueue(buy);
+  assert.deepEqual(items(tab.store), ["tea"]);
+  assert.equal(tab.store.getState().snapshot?.purchases.length, 1);
+  failing = false;
+  await tab.store.recheck();
+  const reload = offlineTab();
+  await reload.store.startup();
+  assert.deepEqual(reload.store.getState().queue, [buy]);
+  assert.deepEqual(items(reload.store), ["tea"]);
+  assert.equal(reload.store.getState().snapshot?.purchases.length, 1);
+});
+
+test("a failed download write yields to a newer snapshot saved by another tab", async t => {
+  const tab = offlineTab();
+  await tab.store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  t.mock.method(globalThis, "fetch", async () => Response.json(serverSnapshot));
+  await tab.reconnect();
+  tab.events.dispatchEvent(new Event("offline"));
+  assert.deepEqual(items(tab.store), ["tea"]);
+  failing = false;
+  const db = await openBasketDB();
+  await writeLocal(db, { snapshot: applyOp(emptySnapshot(), first) });
+  db.close();
+  await tab.store.enqueue(second);
+  assert.deepEqual(items(tab.store), ["coffee", "filters"]);
+});
+
+test("retries a failed acknowledgement write without reapplying a purchase", async t => {
+  const db = await openBasketDB();
+  await writeLocal(db, { snapshot: serverSnapshot });
+  db.close();
+  const tab = offlineTab();
+  await tab.store.startup();
+  const buy: Op = { type: "mark_bought", op_id: second.op_id, id: "tea", purchase_id: "sale" };
+  await tab.store.enqueue(buy);
+  let failing = false;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  t.mock.method(globalThis, "fetch", async () => {
+    failing = true;
+    return Response.json({ snapshot: applyOp(serverSnapshot, buy), results: [{ op_id: buy.op_id, ok: true }] });
+  });
+  await tab.reconnect();
+  tab.events.dispatchEvent(new Event("offline"));
+  assert.deepEqual(tab.store.getState().queue, []);
+  assert.equal(tab.store.getState().snapshot?.purchases.length, 1);
+  failing = false;
+  await tab.store.enqueue(first);
+  const reload = offlineTab();
+  await reload.store.startup();
+  assert.deepEqual(reload.store.getState().queue, [first]);
+  assert.equal(reload.store.getState().snapshot?.purchases.length, 1);
+});
+
 for (const signedOut of [false, true]) {
   test(`an edit blocked by a failed storage check stays with its original session (signed out: ${signedOut})`, async t => {
     const { store } = offlineTab();

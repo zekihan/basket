@@ -1,7 +1,7 @@
 import { ApiError, downloadExport, getSnapshot, getSimilar, postLogout, postOps } from "./api.ts";
-import { clearLocal, finishPendingLogout, openBasketDB, prepareBatch, readLocal, readPendingLogout, RECEIPT_WINDOW_MS, writeLocal } from "./db.ts";
+import { clearLocal, finishPendingLogout, openBasketDB, prepareBatch, projectSnapshot, readLocal, readPendingLogout, RECEIPT_WINDOW_MS, writeLocal } from "./db.ts";
 import { emptySnapshot, filterAckedOps, rebaseSnapshot, ulid } from "./logic.ts";
-import type { BasketDB, LocalChange, LocalState } from "./db.ts";
+import type { BasketDB, LocalChange, LocalState, SnapshotChange } from "./db.ts";
 import type { Item, Op, Snapshot } from "../types.ts";
 
 export interface Toast {
@@ -44,7 +44,7 @@ export class Store {
   private generation: number | undefined;
   private volatileQueue: Op[] = [];
   private volatileAttempts = new WeakMap<Op, number>();
-  private memorySnapshot: Snapshot | undefined;
+  private pendingSnapshot: SnapshotChange | undefined;
   private storageTimer: ReturnType<typeof setTimeout> | null = null;
   private storageBackoffMs = 1000;
   private localUpdate = Promise.resolve<LocalState | undefined>(undefined);
@@ -120,7 +120,7 @@ export class Store {
   }
 
   private scheduleStorageRetry(): void {
-    if (this.state.signedOut || this.state.syncBlocked || this.volatileQueue.length === 0) {
+    if (this.state.signedOut || this.state.syncBlocked || (!this.pendingSnapshot && this.volatileQueue.length === 0)) {
       if (this.storageTimer) clearTimeout(this.storageTimer);
       this.storageTimer = null;
       this.storageBackoffMs = 1000;
@@ -160,11 +160,20 @@ export class Store {
       change = { ...change, hasVolatileAck };
     }
     if (change && "op" in change) {
-      change.fallbackSnapshot = this.memorySnapshot;
+      change.pendingSnapshot = this.pendingSnapshot;
       change.attempts = this.volatileAttempts;
+    } else if (!change) {
+      change = this.pendingSnapshot;
+    } else if (this.pendingSnapshot?.acked) {
+      // A newer server result also covers earlier acknowledgements still missing on disk.
+      change = {
+        ...change,
+        acked: [...this.pendingSnapshot.acked, ...(change.acked ?? [])],
+        hasVolatileAck: change.hasVolatileAck || this.pendingSnapshot.hasVolatileAck,
+      };
     }
     const generation = this.generation;
-    let local: LocalState | null = null;
+    let local: LocalState;
     let db: BasketDB;
     try {
       db = await this.db();
@@ -174,6 +183,7 @@ export class Store {
     }
     try {
       local = await (change ? writeLocal(db, change, generation) : readLocal(db));
+      this.pendingSnapshot = undefined;
     } catch {
       this.resetDb();
       if (!change) {
@@ -182,11 +192,10 @@ export class Store {
       }
       // Before keeping the change in memory only, make sure no sign-out happened meanwhile.
       try {
-        const check = await readLocal(await this.db());
-        if (check.pendingLogout || (generation !== undefined && generation !== check.generation)) local = check;
-        else if ("op" in change && !this.state.signedOut) {
-          this.rememberEdit(change.op);
-          local = check;
+        local = await readLocal(await this.db());
+        if (!this.state.signedOut && !local.pendingLogout && generation === local.generation) {
+          if ("op" in change) this.rememberEdit(change.op);
+          else this.pendingSnapshot = change;
         }
       } catch {
         this.blockSync(change);
@@ -194,28 +203,27 @@ export class Store {
       }
     }
     if (this.state.signedOut) return;
-    if (local?.pendingLogout) {
+    if (local.pendingLogout) {
       this.enterPendingLogout();
-      return;
-    }
-    if (!local) {
-      if (!change || "op" in change) return;
-      // A first download can fail to persist too. Retry against the unprojected
-      // snapshot so a purchase is neither lost nor applied twice.
-      this.memorySnapshot = change.snapshot;
-      const queue = filterAckedOps(this.state.queue, change.acked ?? []);
-      this.setState({ snapshot: rebaseSnapshot(change.snapshot, queue), queue });
       return;
     }
     if (generation !== undefined && generation !== local.generation) {
       this.volatileQueue = [];
-      this.memorySnapshot = undefined;
+      this.pendingSnapshot = undefined;
       this.setState({ snapshot: null, queue: [], signedOut: true, toasts: [], retryIn: null });
       return;
     }
     this.generation = local.generation;
-    if (local.snapshot) this.memorySnapshot = undefined;
-    const base = local.snapshot ?? this.memorySnapshot ?? null;
+    if (this.pendingSnapshot) {
+      const projected = projectSnapshot(local.queue, local.operationRevision, this.pendingSnapshot);
+      if (projected) {
+        this.pendingSnapshot.expectedOperationRevision = local.operationRevision;
+        local = { ...local, snapshot: projected.snapshot, queue: projected.queue };
+      } else {
+        this.pendingSnapshot = undefined;
+      }
+    }
+    const base = local.snapshot;
     const queuedIds = new Set(local.queue.map(op => op.op_id));
     this.volatileQueue = this.volatileQueue.filter(op => !queuedIds.has(op.op_id));
     const snapshot = this.volatileQueue.length > 0
@@ -394,7 +402,7 @@ export class Store {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.volatileQueue = [];
-    this.memorySnapshot = undefined;
+    this.pendingSnapshot = undefined;
     this.scheduleStorageRetry();
     this.setState({ signedOut: true, logoutPending: true, syncBlocked: false, snapshot: null, queue: [], toasts: [], retryIn: null });
     if (retry && this.state.online) void this.finishLogout();
