@@ -94,3 +94,46 @@ test("quick-add from Wishlist keeps the item out of Shopping", async ({ page, si
   await expect(page.getByRole("region", { name: "Shopping" })).toHaveText("Nothing open here yet.");
   await expect(row).toHaveCount(0);
 });
+
+test("invalid quantities and recurrence keep the sheet open without saving partial changes", async ({ page, signIn }) => {
+  await signIn();
+  await quickAdd(page, "tea");
+  const row = itemRow(page, "tea");
+  await expect(row).toBeVisible();
+  await expect(page.getByTestId("sync-status")).toHaveText("Synced");
+  await row.getByRole("button", { name: "tea", exact: true }).click();
+  const sheet = page.getByRole("dialog", { name: "tea" });
+  const save = sheet.getByRole("button", { name: "Save", exact: true });
+  const quantity = sheet.getByLabel("Quantity", { exact: true });
+  const days = sheet.getByLabel("Recurring days", { exact: true });
+  await sheet.getByLabel("Notes").fill("draft");
+
+  for (const value of ["3,5", "0", "1000", "", "2.5"]) {
+    await quantity.fill(value);
+    await save.click();
+    await expect(sheet).toBeVisible();
+    await expect(quantity).toHaveAttribute("aria-invalid", "true");
+    await expect(sheet.getByRole("alert")).toContainText("Quantity");
+  }
+  await quantity.fill("999");
+  for (const value of ["14.5", "0", "731", "7 days"]) {
+    await days.fill(value);
+    await save.click();
+    await expect(days).toHaveAttribute("aria-invalid", "true");
+    await expect(sheet.getByRole("alert")).toContainText("Recurring days");
+  }
+  expect((await snapshot(page)).items).toMatchObject([{ quantity: 1, recurring_days: null, notes: "" }]);
+
+  await days.fill("730");
+  await save.click();
+  await expect(sheet).toBeHidden();
+  await expect(page.getByTestId("sync-status")).toHaveText("Synced");
+  expect((await snapshot(page)).items).toMatchObject([{ quantity: 999, recurring_days: 730, notes: "draft" }]);
+
+  await row.getByRole("button", { name: "tea", exact: true }).click();
+  await days.fill("");
+  await save.click();
+  await expect(sheet).toBeHidden();
+  await expect(page.getByTestId("sync-status")).toHaveText("Synced");
+  expect((await snapshot(page)).items).toMatchObject([{ quantity: 999, recurring_days: null }]);
+});

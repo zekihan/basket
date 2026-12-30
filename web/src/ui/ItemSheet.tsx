@@ -65,6 +65,13 @@ function useDraft<T extends string>(value: T): [T, (next: T) => void] {
   return [draft ?? value, next => setDraft(next === value ? undefined : next)];
 }
 
+function wholeNumber(input: string, max: number): number | undefined {
+  const digits = input.trim();
+  if (!/^\d+$/.test(digits)) return undefined;
+  const value = Number(digits);
+  return value >= 1 && value <= max ? value : undefined;
+}
+
 export function ItemSheet({ itemId, snapshot, onClose }: { itemId: string; snapshot: Snapshot; onClose: () => void }): React.JSX.Element {
   const store = getStore();
   const item = snapshot.items.find(entry => entry.id === itemId);
@@ -75,30 +82,31 @@ export function ItemSheet({ itemId, snapshot, onClose }: { itemId: string; snaps
   const [recurring, setRecurring] = useDraft(item?.recurring_days?.toString() ?? "");
   const [list, setList] = useDraft(item?.list ?? "shopping");
   const [busy, setBusy] = useState(false);
+  const [showErrors, setShowErrors] = useState(false);
 
   if (!item) return <></>;
   const current = item;
   const purchases = snapshot.purchases.filter(p => p.item_id === current.id);
   const isShopping = list === "shopping";
+  const qty = wholeNumber(quantity, 999);
+  const days = isShopping && recurring.trim() ? wholeNumber(recurring, 730) : null;
+  const invalidQuantity = showErrors && qty === undefined;
+  const invalidDays = showErrors && days === undefined;
 
   async function save(): Promise<void> {
+    if (qty === undefined || days === undefined) {
+      setShowErrors(true);
+      return;
+    }
     setBusy(true);
     const fields: ItemFields = {};
     if (title.trim() && title.trim() !== current.title) fields.title = title.trim();
-    const qty = Number.parseInt(quantity, 10);
-    if (Number.isFinite(qty) && qty >= 1 && qty <= 999 && qty !== current.quantity) fields.quantity = qty;
+    if (qty !== current.quantity) fields.quantity = qty;
     if (notes !== current.notes) fields.notes = notes;
     const priceNow = targetPrice.trim() ? targetPrice.trim() : null;
     if (priceNow !== current.target_price) fields.target_price = priceNow;
     if (list !== current.list) fields.list = list;
-    if (list === "wishlist") {
-      if (current.recurring_days !== null) fields.recurring_days = null;
-    } else if (recurring.trim()) {
-      const days = Number.parseInt(recurring, 10);
-      if (Number.isFinite(days) && days >= 1 && days <= 730 && days !== current.recurring_days) fields.recurring_days = days;
-    } else if (current.recurring_days !== null) {
-      fields.recurring_days = null;
-    }
+    if (days !== current.recurring_days) fields.recurring_days = days;
     if (Object.keys(fields).length > 0) {
       await store.enqueue({ op_id: ulid(), type: "update_item", id: current.id, fields });
     }
@@ -116,8 +124,17 @@ export function ItemSheet({ itemId, snapshot, onClose }: { itemId: string; snaps
           </label>
           <label className="field">
             Quantity
-            <input inputMode="numeric" value={quantity} onChange={event => setQuantity(event.target.value)} />
+            <input
+              inputMode="numeric"
+              value={quantity}
+              onChange={event => setQuantity(event.target.value)}
+              aria-invalid={invalidQuantity}
+              aria-describedby={invalidQuantity ? "quantity-error" : undefined}
+            />
           </label>
+          {invalidQuantity && (
+            <p role="alert" className="error-text" id="quantity-error">Quantity must be a whole number from 1 to 999.</p>
+          )}
           <label className="field">
             Notes
             <textarea value={notes} onChange={event => setNotes(event.target.value)} />
@@ -135,8 +152,18 @@ export function ItemSheet({ itemId, snapshot, onClose }: { itemId: string; snaps
           {isShopping && (
             <label className="field">
               Recurring days
-              <input inputMode="numeric" value={recurring} onChange={event => setRecurring(event.target.value)} placeholder="60" />
+              <input
+                inputMode="numeric"
+                value={recurring}
+                onChange={event => setRecurring(event.target.value)}
+                placeholder="60"
+                aria-invalid={invalidDays}
+                aria-describedby={invalidDays ? "recurring-error" : undefined}
+              />
             </label>
+          )}
+          {invalidDays && (
+            <p role="alert" className="error-text" id="recurring-error">Recurring days must be a whole number from 1 to 730.</p>
           )}
           <fieldset>
             <legend>List</legend>
