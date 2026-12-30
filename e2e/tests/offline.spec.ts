@@ -79,6 +79,34 @@ test("reloads queued changes offline and applies them exactly once after reconne
   expect(remoteAfter.purchases).toMatchObject([{ item_id: coffeeId, quantity: 1 }]);
 });
 
+test("warns about memory-only changes until a local retry saves them offline", async ({ page, context, signIn }) => {
+  await signIn();
+  await expect(page.getByTestId("sync-status")).toHaveText("Synced");
+  await context.setOffline(true);
+  await expect(page.getByTestId("sync-status")).toHaveText("Offline");
+  await page.evaluate(() => {
+    const transaction = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (...args) {
+      const tx = transaction.apply(this, args);
+      if (args[1] === "readwrite") queueMicrotask(() => tx.abort());
+      return tx;
+    };
+    window.addEventListener("restore-storage", () => { IDBDatabase.prototype.transaction = transaction; });
+  });
+
+  await quickAdd(page, "tea");
+  await expect(itemRow(page, "tea")).toBeVisible();
+  await expect(page.getByText("Change saved.")).toHaveCount(0);
+  const warning = page.getByRole("alert");
+  await expect(warning).toContainText("only in this tab");
+  await page.evaluate(() => window.dispatchEvent(new Event("restore-storage")));
+  await expect(warning).toHaveCount(0);
+
+  await page.reload();
+  await expect(itemRow(page, "tea")).toBeVisible();
+  await expect(page.getByTestId("sync-status")).toHaveText("Offline · 1 pending");
+});
+
 test("Undo after a rejected offline edit leaves another tab's deletion alone", async ({ page, context, signIn }) => {
   await signIn();
   await quickAdd(page, "tea");

@@ -21,7 +21,7 @@ export interface LocalState {
 }
 
 export type LocalChange =
-  | { op: Op; precedingOps?: readonly Op[] }
+  | { op: Op; precedingOps?: readonly Op[]; fallbackSnapshot?: Snapshot }
   | { snapshot: Snapshot; acked?: string[]; hasVolatileAck?: boolean; expectedOperationRevision?: number };
 
 const NAME = "basket";
@@ -104,7 +104,7 @@ async function updateTransaction(
         queue.push(op);
       }
       if (additions.length > 0) {
-        snapshot = rebaseSnapshot(snapshot ?? emptySnapshot(), additions);
+        snapshot = rebaseSnapshot(snapshot ?? change.fallbackSnapshot ?? emptySnapshot(), additions);
         await snapshotStore.put(snapshot, KEY);
       }
     } else {

@@ -33,7 +33,19 @@ export default function App(): React.JSX.Element {
     return () => clearTimeout(timer);
   }, [state.undoTarget]);
 
+  useEffect(() => {
+    if (!state.hasVolatileEdits || state.signedOut) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [state.hasVolatileEdits, state.signedOut]);
+
   const gate = gateFor(state);
+  const storageWarning = state.hasVolatileEdits && (
+    <div className="sync-banner" role="alert">
+      Some changes are only in this tab. Keep it open until they are saved or synced.
+    </div>
+  );
 
   if (gate === "logout-pending") {
     return (
@@ -60,6 +72,7 @@ export default function App(): React.JSX.Element {
           <p data-testid="check-failed" role="status">
             Could not check whether sign-out is pending, so nothing is loaded yet.
           </p>
+          {storageWarning}
           <button type="button" className="button primary" data-testid="retry-check" onClick={() => void store.recheck()}>
             Try again
           </button>
@@ -113,6 +126,7 @@ export default function App(): React.JSX.Element {
         </div>
       </header>
       <main className="shell workspace">
+        {storageWarning}
         {!snapshot && (
           <div className="sync-banner" role="status">
             <span>{state.online ? "Loading your lists…" : "Offline — showing what you have."}</span>
@@ -156,7 +170,7 @@ export default function App(): React.JSX.Element {
       {purchaseFor && <PurchaseSheet purchaseId={purchaseFor.purchaseId} itemTitle={purchaseFor.title} onClose={() => setPurchaseFor(null)} />}
       {undoTarget && (
         <div className="toast">
-          <span>Change saved.</span>
+          <span>{state.hasVolatileEdits ? "Change pending." : "Change saved."}</span>
           <button
             type="button"
             className="button small quiet"

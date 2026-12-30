@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { beforeEach, test } from "node:test";
+import { beforeEach, test, type TestContext } from "node:test";
 import "fake-indexeddb/auto";
 import { clearLocal, openBasketDB, readLocal, writeLocal } from "../src/data/db.ts";
 import { applyOp, emptySnapshot } from "../src/data/logic.ts";
@@ -56,6 +56,87 @@ function synced(store: Store): Promise<void> {
       unsubscribe();
       resolve();
     });
+  });
+}
+
+function abortTransactions(t: TestContext, fail: (mode?: IDBTransactionMode) => boolean) {
+  const transaction = IDBDatabase.prototype.transaction;
+  t.mock.method(IDBDatabase.prototype, "transaction", function (this: IDBDatabase, ...args: Parameters<IDBDatabase["transaction"]>) {
+    const tx = transaction.apply(this, args);
+    if (fail(args[1])) queueMicrotask(() => tx.abort());
+    return tx;
+  });
+}
+
+test("retries memory-only edits while offline and clears the warning after persistence", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store } = offlineTab();
+  await store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  await store.enqueue(first);
+  await store.enqueue(second);
+  assert.equal(store.getState().hasVolatileEdits, true);
+  assert.deepEqual(items(store), ["coffee", "filters"]);
+
+  const db = await openBasketDB();
+  assert.deepEqual((await readLocal(db)).queue, []);
+  failing = false;
+  const saved = signal();
+  const unsubscribe = store.subscribe(() => {
+    if (!store.getState().hasVolatileEdits) saved.resolve();
+  });
+  t.mock.timers.tick(1000);
+  await saved.promise;
+  unsubscribe();
+  assert.deepEqual((await readLocal(db)).queue, [first, second]);
+  db.close();
+  const reload = offlineTab();
+  await reload.store.startup();
+  assert.deepEqual(items(reload.store), ["coffee", "filters"]);
+});
+
+test("retries an offline purchase against a snapshot that could only be loaded in memory", async t => {
+  const tab = offlineTab();
+  await tab.store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  t.mock.method(globalThis, "fetch", async () => Response.json(serverSnapshot));
+  await tab.reconnect();
+  tab.events.dispatchEvent(new Event("offline"));
+  assert.deepEqual(tab.store.getState().snapshot, serverSnapshot);
+
+  const buy: Op = { type: "mark_bought", op_id: first.op_id, id: "tea", purchase_id: "sale" };
+  await tab.store.enqueue(buy);
+  assert.equal(tab.store.getState().snapshot?.purchases.length, 1);
+  failing = false;
+  await tab.store.recheck();
+  const reload = offlineTab();
+  await reload.store.startup();
+  assert.deepEqual(reload.store.getState().queue, [buy]);
+  assert.equal(reload.store.getState().snapshot?.items[0].status, "bought");
+  assert.equal(reload.store.getState().snapshot?.purchases.length, 1);
+});
+
+for (const signedOut of [false, true]) {
+  test(`an edit blocked by a failed storage check stays with its original session (signed out: ${signedOut})`, async t => {
+    const { store } = offlineTab();
+    await store.startup();
+    let failing = true;
+    abortTransactions(t, () => failing);
+    await store.enqueue(first);
+    assert.equal(store.getState().syncBlocked, true);
+    assert.equal(store.getState().undoTarget, null);
+    assert.deepEqual(store.getState().queue, []);
+
+    failing = false;
+    const db = await openBasketDB();
+    if (signedOut) await clearLocal(db);
+    await store.recheck();
+    assert.deepEqual((await readLocal(db)).queue, signedOut ? [] : [first]);
+    assert.equal(store.getState().signedOut, signedOut);
+    assert.equal(store.getState().hasVolatileEdits, false);
+    db.close();
   });
 }
 
@@ -128,15 +209,11 @@ for (const [description, failedWrites] of [
   test(description, { timeout: 5000 }, async t => {
     const tab = offlineTab();
     await tab.store.startup();
-    const transaction = IDBDatabase.prototype.transaction;
     let failuresRemaining: number = failedWrites;
-    t.mock.method(IDBDatabase.prototype, "transaction", function (this: IDBDatabase, ...args: Parameters<IDBDatabase["transaction"]>) {
-      const tx = transaction.apply(this, args);
-      if (args[1] === "readwrite" && failuresRemaining > 0) {
-        failuresRemaining--;
-        queueMicrotask(() => tx.abort());
-      }
-      return tx;
+    abortTransactions(t, mode => {
+      if (mode !== "readwrite" || failuresRemaining === 0) return false;
+      failuresRemaining--;
+      return true;
     });
     const edit: Op = { op_id: second.op_id, type: "update_item", id: first.id, fields: { title: "dark roast" } };
     const sent: Op[] = [];

@@ -231,6 +231,11 @@ delete wins over any edit of the same item, earlier or later. There is no
 conflict UI. After every send the client
 replaces its snapshot with the server's.
 
+If IndexedDB cannot save an edit, the tab warns that closing it can lose
+changes and retries storage even offline. A failed session check keeps the
+edit hidden until the same session is confirmed. Signing out discards those
+edits along with the persisted queue.
+
 ### Agent access (MCP)
 
 Streamable HTTP at `/mcp`, enabled when `MCP_CLIENT_ID` is set. Bearer JWT
