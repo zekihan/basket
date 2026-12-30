@@ -170,7 +170,7 @@ export default function App(): React.JSX.Element {
           </>
         )}
       </main>
-      {selectedId && snapshot && <ItemSheet itemId={selectedId} snapshot={snapshot} onClose={() => setSelectedId(null)} />}
+      {selectedId && snapshot && <ItemSheet key={selectedId} itemId={selectedId} snapshot={snapshot} onClose={() => setSelectedId(null)} />}
       {purchaseFor && <PurchaseSheet purchaseId={purchaseFor.purchaseId} itemTitle={purchaseFor.title} onClose={() => setPurchaseFor(null)} />}
       {undoTarget && (
         <div className="toast">

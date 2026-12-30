@@ -79,6 +79,40 @@ test("reloads queued changes offline and applies them exactly once after reconne
   expect(remoteAfter.purchases).toMatchObject([{ item_id: coffeeId, quantity: 1 }]);
 });
 
+test("resuming an offline sheet preserves drafts and refreshes untouched fields", async ({ page, context, signIn }) => {
+  await signIn();
+  await quickAdd(page, "tea, original");
+  const status = page.getByTestId("sync-status");
+  await expect(itemRow(page, "tea")).toBeVisible();
+  await expect(status).toHaveText("Synced");
+  const other = await context.newPage();
+  await other.goto(page.url());
+  await expect(itemRow(other, "tea")).toBeVisible();
+  await expect(other.getByTestId("sync-status")).toHaveText("Synced");
+
+  await context.setOffline(true);
+  await expect(status).toHaveText("Offline");
+  await itemRow(page, "tea").getByRole("button", { name: "tea", exact: true }).click();
+  const sheet = page.getByRole("dialog", { name: "tea" });
+  await sheet.getByLabel("Notes").fill("draft");
+  await itemRow(other, "tea").getByRole("button", { name: "tea", exact: true }).click();
+  const peer = other.getByRole("dialog", { name: "tea" });
+  await peer.getByLabel("Quantity").fill("4");
+  await peer.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(other.getByTestId("sync-status")).toHaveText("Offline · 1 pending");
+  await other.close();
+
+  await page.bringToFront();
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(sheet.getByLabel("Quantity")).toHaveValue("4");
+  await expect(sheet.getByLabel("Notes")).toHaveValue("draft");
+  await sheet.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(status).toHaveText("Offline · 2 pending");
+  await context.setOffline(false);
+  await expect(status).toHaveText("Synced");
+  expect((await snapshot(page)).items).toMatchObject([{ title: "tea", notes: "draft", quantity: 4 }]);
+});
+
 test("an offline check-off keeps its local calendar day and the quantity shown at purchase", async ({ page, context, signIn }) => {
   await signIn();
   await quickAdd(page, "tea");

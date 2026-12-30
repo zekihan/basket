@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type React from "react";
 import { ulid } from "../data/logic.ts";
 import { getStore } from "../data/index.ts";
@@ -59,27 +59,22 @@ export function PurchaseSheet({ purchaseId, itemTitle, onClose }: { purchaseId: 
   );
 }
 
+// Keep edits across snapshot replacements and follow the latest value for untouched fields.
+function useDraft<T extends string>(value: T): [T, (next: T) => void] {
+  const [draft, setDraft] = useState<T>();
+  return [draft ?? value, next => setDraft(next === value ? undefined : next)];
+}
+
 export function ItemSheet({ itemId, snapshot, onClose }: { itemId: string; snapshot: Snapshot; onClose: () => void }): React.JSX.Element {
   const store = getStore();
   const item = snapshot.items.find(entry => entry.id === itemId);
-  const [title, setTitle] = useState(item?.title ?? "");
-  const [quantity, setQuantity] = useState(String(item?.quantity ?? 1));
-  const [notes, setNotes] = useState(item?.notes ?? "");
-  const [targetPrice, setTargetPrice] = useState(item?.target_price ?? "");
-  const [recurring, setRecurring] = useState(item?.recurring_days !== null && item?.recurring_days !== undefined ? String(item.recurring_days) : "");
-  const [list, setList] = useState(item?.list ?? "shopping");
+  const [title, setTitle] = useDraft(item?.title ?? "");
+  const [quantity, setQuantity] = useDraft(String(item?.quantity ?? 1));
+  const [notes, setNotes] = useDraft(item?.notes ?? "");
+  const [targetPrice, setTargetPrice] = useDraft(item?.target_price ?? "");
+  const [recurring, setRecurring] = useDraft(item?.recurring_days?.toString() ?? "");
+  const [list, setList] = useDraft(item?.list ?? "shopping");
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (item) {
-      setTitle(item.title);
-      setQuantity(String(item.quantity));
-      setNotes(item.notes);
-      setTargetPrice(item.target_price ?? "");
-      setRecurring(item.recurring_days !== null && item.recurring_days !== undefined ? String(item.recurring_days) : "");
-      setList(item.list);
-    }
-  }, [item]);
 
   if (!item) return <></>;
   const current = item;
