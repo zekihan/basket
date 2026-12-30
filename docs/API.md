@@ -98,7 +98,7 @@ type Op =
   | { op_id: string; type: "reopen_item"; id: string }
   | { op_id: string; type: "archive_item"; id: string }
   | { op_id: string; type: "delete_purchase"; purchase_id: string }
-  | { op_id: string; type: "undo" }
+  | { op_id: string; type: "undo"; target_op_id?: string }
   | { op_id: string; type: "set_time_zone"; time_zone: string };
 
 interface OpResult {
@@ -130,8 +130,10 @@ Semantics:
 - `archive_item` sets status `archived` from any status. `reopen_item` sets
   `open` from `bought` or `archived`.
 - `undo` reverts the actor's most recent change log row (see Undo below).
-  With none, it is `not_found`; a version mismatch is `conflict` and the
-  message names the item title.
+  The PWA includes the original operation's ULID as `target_op_id`. If that
+  operation is not the latest saved change, the server returns `conflict`.
+  Older clients may omit this check. With no change, the result is
+  `not_found`. A version mismatch is `conflict` and names the item title.
 - `set_time_zone` validates an IANA name and is not written to the change log.
 
 ## Undo

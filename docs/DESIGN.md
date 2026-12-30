@@ -151,8 +151,9 @@ PWA's undo only sees PWA changes. Neither can undo the other's last action.
 `undo` reverts the most recent MCP change if every row it touched still has the
 version that change produced. Otherwise it refuses and names the item that has
 changed since. Undo is itself logged and can be undone: undoing twice
-re-applies the change. The PWA has its own undo snackbar for its last action,
-with the same version check.
+re-applies the change. The PWA's undo snackbar targets the operation that
+opened it, with the same version check. If the edit failed or another PWA
+change superseded it, Undo leaves the previous change alone.
 
 ## 6. Screens
 

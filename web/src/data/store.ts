@@ -18,7 +18,7 @@ export interface StoreState {
   syncBlocked: boolean;
   sending: boolean;
   toasts: Toast[];
-  lastMutationAt: number | null;
+  undoTarget: string | null;
   retryIn: number | null;
 }
 
@@ -55,7 +55,7 @@ export class Store {
       syncBlocked: false,
       sending: false,
       toasts: [],
-      lastMutationAt: null,
+      undoTarget: null,
       retryIn: null,
     };
     if (typeof window !== "undefined") {
@@ -236,7 +236,7 @@ export class Store {
     const withId: Op = { ...op, op_id: op.op_id ?? ulid() } as Op;
     await this.updateLocal({ op: withId });
     if (this.state.signedOut) return;
-    this.setState({ lastMutationAt: withId.type === "set_time_zone" ? null : Date.now() });
+    this.setState({ undoTarget: this.state.syncBlocked || withId.type === "set_time_zone" ? null : withId.op_id });
     void this.sendQueue();
   }
 
@@ -258,6 +258,7 @@ export class Store {
       await this.updateLocal({ snapshot: response.snapshot, acked });
       if (this.state.signedOut) return;
       for (const result of response.results) {
+        if (!result.ok && result.op_id === this.state.undoTarget) this.setState({ undoTarget: null });
         if (!result.ok && result.error) this.pushToast(result.error.message);
       }
     }

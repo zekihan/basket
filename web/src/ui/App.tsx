@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type React from "react";
 import { gateFor, getStore } from "../data/index.ts";
 import { archivedItems, boughtItems, ulid } from "../data/logic.ts";
@@ -25,24 +25,13 @@ export default function App(): React.JSX.Element {
   const [purchaseFor, setPurchaseFor] = useState<{ purchaseId: string; title: string } | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [showUndo, setShowUndo] = useState(false);
-  const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastMutation = useRef<number | null>(null);
 
   useEffect(() => {
-    if (state.lastMutationAt === null) {
-      lastMutation.current = null;
-      if (undoTimer.current) clearTimeout(undoTimer.current);
-      setShowUndo(false);
-    } else if (state.lastMutationAt !== lastMutation.current) {
-      lastMutation.current = state.lastMutationAt;
-      setShowUndo(true);
-      if (undoTimer.current) clearTimeout(undoTimer.current);
-      undoTimer.current = setTimeout(() => setShowUndo(false), 5000);
-    }
-    return () => {
-      if (undoTimer.current) clearTimeout(undoTimer.current);
-    };
-  }, [state.lastMutationAt]);
+    setShowUndo(state.undoTarget !== null);
+    if (!state.undoTarget) return;
+    const timer = setTimeout(() => setShowUndo(false), 5000);
+    return () => clearTimeout(timer);
+  }, [state.undoTarget]);
 
   const gate = gateFor(state);
 
@@ -93,7 +82,7 @@ export default function App(): React.JSX.Element {
 
   const snapshot = state.snapshot;
   const pending = state.queue.length;
-  const canUndo = !!(snapshot && snapshot.can_undo && showUndo);
+  const undoTarget = snapshot?.can_undo && showUndo ? state.undoTarget : null;
 
   function handleBought(item: Item): void {
     const purchaseId = ulid();
@@ -165,7 +154,7 @@ export default function App(): React.JSX.Element {
       </main>
       {selectedId && snapshot && <ItemSheet itemId={selectedId} snapshot={snapshot} onClose={() => setSelectedId(null)} />}
       {purchaseFor && <PurchaseSheet purchaseId={purchaseFor.purchaseId} itemTitle={purchaseFor.title} onClose={() => setPurchaseFor(null)} />}
-      {canUndo && (
+      {undoTarget && (
         <div className="toast">
           <span>Change saved.</span>
           <button
@@ -173,7 +162,7 @@ export default function App(): React.JSX.Element {
             className="button small quiet"
             data-testid="undo-button"
             onClick={() => {
-              void store.enqueue({ op_id: ulid(), type: "undo" });
+              void store.enqueue({ op_id: ulid(), type: "undo", target_op_id: undoTarget });
               setShowUndo(false);
             }}
           >

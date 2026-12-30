@@ -113,12 +113,14 @@ func (current state) apply(ctx context.Context, actor string, op *Op) (mutationR
 
 		return mutationResult{}, nil
 	case OpUndo:
-		return current.undo(ctx, actor)
+		return current.undo(ctx, actor, op)
 	default:
 		change, err := current.prepare(ctx, op)
 		if err != nil {
 			return mutationResult{}, err
 		}
+
+		change.OpID = op.OpID
 
 		return current.commit(ctx, actor, op.Type, change)
 	}

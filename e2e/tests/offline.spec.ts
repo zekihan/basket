@@ -79,6 +79,41 @@ test("reloads queued changes offline and applies them exactly once after reconne
   expect(remoteAfter.purchases).toMatchObject([{ item_id: coffeeId, quantity: 1 }]);
 });
 
+test("Undo after a rejected offline edit leaves another tab's deletion alone", async ({ page, context, signIn }) => {
+  await signIn();
+  await quickAdd(page, "tea");
+  const row = itemRow(page, "tea");
+  const status = page.getByTestId("sync-status");
+  await expect(row).toBeVisible();
+  await expect(status).toHaveText("Synced");
+  const id = await row.getAttribute("data-item-id");
+  expect(id).toBeTruthy();
+
+  await context.setOffline(true);
+  await expect(status).toHaveText("Offline");
+  await row.getByRole("button", { name: "tea", exact: true }).click();
+  const sheet = page.getByRole("dialog", { name: "tea" });
+  await sheet.getByLabel("Quantity").fill("2");
+  await sheet.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(status).toHaveText("Offline · 1 pending");
+  await page.getByTestId("undo-button").click();
+  await expect(status).toHaveText("Offline · 2 pending");
+
+  const removal: Op = { op_id: "01ARZ3NDEKTSV4RRFFQ69G5FAZ", type: "remove_item", id: id! };
+  const write = await page.request.post("/api/ops", {
+    headers: { "X-Basket-Request": "1" },
+    data: { ops: [removal] },
+  });
+  await expect(write).toBeOK();
+  expect((await snapshot(page)).items).toEqual([]);
+
+  await context.setOffline(false);
+  await expect(status).toHaveText("Synced");
+  expect((await snapshot(page)).items).toEqual([]);
+  await expect(row).toHaveCount(0);
+  await expect(page.getByTestId("undo-button")).toHaveCount(0);
+});
+
 test("restores two closed tabs' offline edits and sends them once when both tabs reconnect", async ({ page, context, signIn }) => {
   await signIn();
   await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null)).toBe(true);
