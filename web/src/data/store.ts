@@ -1,6 +1,6 @@
 import { ApiError, downloadExport, getSnapshot, getSimilar, postLogout, postOps } from "./api.ts";
 import { clearLocal, finishPendingLogout, openBasketDB, prepareBatch, readLocal, readPendingLogout, RECEIPT_WINDOW_MS, writeLocal } from "./db.ts";
-import { batchOps, emptySnapshot, filterAckedOps, rebaseSnapshot, ulid } from "./logic.ts";
+import { emptySnapshot, filterAckedOps, rebaseSnapshot, ulid } from "./logic.ts";
 import type { BasketDB, LocalChange, LocalState } from "./db.ts";
 import type { Item, Op, Snapshot } from "../types.ts";
 
@@ -276,22 +276,19 @@ export class Store {
     void this.sendQueue();
   }
 
-  private async expiredAttempts(batch: Op[]): Promise<string[] | null> {
+  private prepareVolatileBatch(batch: Op[]): string[] {
     const now = Date.now();
-    const durable: string[] = [];
     const expired: string[] = [];
     for (const op of batch) {
-      if (!this.volatileQueue.includes(op)) {
-        durable.push(op.op_id);
-        continue;
-      }
       const first = this.volatileAttempts.get(op);
-      if (first === undefined) this.volatileAttempts.set(op, now);
-      else if (now - first > RECEIPT_WINDOW_MS) expired.push(op.op_id);
+      if (first !== undefined && now - first > RECEIPT_WINDOW_MS) expired.push(op.op_id);
     }
-    if (expired.length > 0 || durable.length === 0) return expired;
-    if (this.generation === undefined) return null;
-    return prepareBatch(await this.db(), durable, this.generation, now);
+    if (expired.length === 0) {
+      for (const op of batch) {
+        if (!this.volatileAttempts.has(op)) this.volatileAttempts.set(op, now);
+      }
+    }
+    return expired;
   }
 
   private async syncQueue(refresh: boolean): Promise<void> {
@@ -305,8 +302,14 @@ export class Store {
       await this.updateLocal({ snapshot, expectedOperationRevision: local?.operationRevision });
     }
     while (!this.state.signedOut && !this.state.syncBlocked && this.state.online && this.state.queue.length > 0) {
-      const [batch] = batchOps(this.state.queue, BATCH);
-      const expired = await this.expiredAttempts(batch);
+      if (this.generation === undefined) return;
+      // Memory-only edits follow the durable queue. Prepare them separately so a
+      // failed IndexedDB transaction cannot start their receipt window.
+      const durable = this.state.queue.length - this.volatileQueue.length;
+      const batch = this.state.queue.slice(0, durable ? Math.min(durable, BATCH) : BATCH);
+      const expired = durable
+        ? await prepareBatch(await this.db(), batch.map(op => op.op_id), this.generation, Date.now())
+        : this.prepareVolatileBatch(batch);
       if (this.state.signedOut || this.state.syncBlocked || !this.state.online) return;
       if (!expired) {
         await this.updateLocal();

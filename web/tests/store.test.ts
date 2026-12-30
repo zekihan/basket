@@ -339,6 +339,65 @@ test("does not post a durable edit when recording the attempt failed", async t =
   assert.deepEqual(tab.store.getState().queue, []);
 });
 
+test("saving a previously sent memory-only edit preserves its initial receipt window", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const tab = offlineTab();
+  await tab.store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  await tab.store.enqueue(first);
+  const fetch = t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === "/api/ops") throw new TypeError("lost reply");
+    return Response.json(serverSnapshot);
+  });
+  await tab.reconnect();
+  assert.equal(tab.store.getState().hasVolatileEdits, true);
+  tab.events.dispatchEvent(new Event("offline"));
+  now += 20 * 24 * 60 * 60 * 1000;
+  failing = false;
+  await tab.store.recheck();
+  assert.equal(tab.store.getState().hasVolatileEdits, false);
+  const reopened = offlineTab();
+  await reopened.store.startup();
+  now += 11 * 24 * 60 * 60 * 1000;
+  await reopened.reconnect();
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), ["/api/ops", "/api/snapshot"]);
+  assert.deepEqual(items(reopened.store), ["tea"]);
+  assert.match(reopened.store.getState().toasts[0].message, /30 days/);
+});
+
+test("a failed batch preparation cannot expire an unsent memory-only edit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const tab = offlineTab();
+  await tab.store.startup();
+  await tab.store.enqueue(first);
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  await tab.store.enqueue(second);
+  assert.equal(tab.store.getState().hasVolatileEdits, true);
+  const sent: Op[] = [];
+  let remote = emptySnapshot();
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    if (url === "/api/snapshot") return Response.json(remote);
+    const { ops } = JSON.parse(String(options.body)) as { ops: Op[] };
+    sent.push(...ops);
+    remote = ops.reduce(applyOp, remote);
+    return Response.json({ snapshot: remote, results: ops.map(op => ({ op_id: op.op_id, ok: true })) });
+  });
+  await tab.reconnect();
+  assert.deepEqual(sent, []);
+  now += 31 * 24 * 60 * 60 * 1000;
+  failing = false;
+  await tab.store.sendQueue();
+  assert.deepEqual(sent, [first, second]);
+  assert.deepEqual(items(tab.store), ["coffee", "filters"]);
+  assert.deepEqual(tab.store.getState().toasts, []);
+});
+
 for (const [description, failedWrites] of [
   ["sends an operation kept in memory before the next persisted operation", 1],
   ["sends two operations in order when both persist", 0],
