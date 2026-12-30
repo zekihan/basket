@@ -201,6 +201,55 @@ test("reapplies edits queued during a reconnect refresh before sending them in o
   assert.deepEqual(tab.store.getState().snapshot, committed);
 });
 
+for (const trigger of ["resume", "resume after failure", "empty send after failure"]) {
+  test(`refreshes cached lists on ${trigger}`, { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const cached = applyOp(emptySnapshot(), first);
+    const db = await openBasketDB();
+    await writeLocal(db, { snapshot: cached });
+    db.close();
+
+    const doc = Object.assign(new EventTarget(), { visibilityState: "hidden" });
+    Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
+    Object.assign(globalThis, { window: new EventTarget(), document: doc });
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "window");
+      Reflect.deleteProperty(globalThis, "document");
+    });
+    let calls = 0;
+    const failFirst = trigger !== "resume";
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      assert.equal(url, "/api/snapshot");
+      calls++;
+      if (calls === 1 && failFirst) throw new TypeError("temporary outage");
+      return Response.json(calls === 1 ? cached : serverSnapshot);
+    });
+
+    const store = new Store();
+    await store.startup();
+    assert.equal(store.getState().retryIn, failFirst ? 1000 : null);
+    assert.deepEqual(store.getState().snapshot, cached);
+    if (trigger.startsWith("resume")) {
+      const started = signal();
+      const unsubscribe = store.subscribe(() => {
+        if (store.getState().sending) started.resolve();
+      });
+      doc.visibilityState = "visible";
+      doc.dispatchEvent(new Event("visibilitychange"));
+      await started.promise;
+      unsubscribe();
+      if (store.getState().sending) await synced(store);
+    } else {
+      await store.sendQueue();
+    }
+    t.mock.timers.tick(60000);
+    if (store.getState().sending) await synced(store);
+    assert.equal(calls, 2);
+    assert.equal(store.getState().retryIn, null);
+    assert.deepEqual(store.getState().snapshot, serverSnapshot);
+  });
+}
+
 for (const expired of [false, true]) {
   test(`an unconfirmed operation is retried only through day 30 (expired: ${expired})`, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] });

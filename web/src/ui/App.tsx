@@ -124,7 +124,7 @@ export default function App(): React.JSX.Element {
             Basket
           </button>
           <p data-testid="sync-status" className="hint num" role="status">
-            {!state.online ? "Offline" : state.sending ? "Syncing…" : "Synced"}
+            {!state.online ? "Offline" : state.sending ? "Syncing…" : state.retryIn !== null ? "Retrying…" : "Synced"}
             {pending > 0 ? ` · ${pending} pending` : ""}
           </p>
         </div>

@@ -73,9 +73,8 @@ export class Store {
           void this.finishLogout();
           return;
         }
-        // Another tab may have signed out: look at the shared state even when offline.
-        // Without a snapshot, also resume what a failed startup read skipped.
-        void this.updateLocal().then(() => this.sendQueue(this.state.snapshot === null));
+        // Check shared state even offline. When online, also pick up changes from other clients.
+        void this.updateLocal().then(() => this.sendQueue(true));
       });
     }
   }
@@ -299,7 +298,8 @@ export class Store {
     if (this.state.signedOut || !this.state.online) return;
     const local = await this.updateLocal();
     if (this.state.signedOut || this.state.syncBlocked || !this.state.online) return;
-    if (this.state.queue.length === 0 && refresh) {
+    // An empty send must not cancel a failed refresh without obtaining a snapshot.
+    if (this.state.queue.length === 0 && (refresh || this.state.retryIn !== null)) {
       const snapshot = await getSnapshot();
       if (this.state.signedOut) return;
       await this.updateLocal({ snapshot, expectedOperationRevision: local?.operationRevision });
