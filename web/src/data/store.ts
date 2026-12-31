@@ -1,7 +1,7 @@
 import { ApiError, downloadExport, getSnapshot, getSimilar, postLogout, postOps } from "./api.ts";
-import { clearLocal, finishPendingLogout, openBasketDB, readLocal, readPendingLogout, writeLocal } from "./db.ts";
-import { batchOps, emptySnapshot, filterAckedOps, rebaseSnapshot, ulid } from "./logic.ts";
-import type { BasketDB, LocalChange, LocalState } from "./db.ts";
+import { clearLocal, finishPendingLogout, openBasketDB, prepareBatch, projectSnapshot, readLocal, readPendingLogout, RECEIPT_WINDOW_MS, writeLocal } from "./db.ts";
+import { emptySnapshot, filterAckedOps, rebaseSnapshot, ulid } from "./logic.ts";
+import type { BasketDB, LocalChange, LocalState, SnapshotChange } from "./db.ts";
 import type { Item, Op, Snapshot } from "../types.ts";
 
 export interface Toast {
@@ -16,9 +16,10 @@ export interface StoreState {
   signedOut: boolean;
   logoutPending: boolean;
   syncBlocked: boolean;
+  hasVolatileEdits: boolean;
   sending: boolean;
   toasts: Toast[];
-  lastMutationAt: number | null;
+  undoTarget: string | null;
   retryIn: number | null;
 }
 
@@ -42,6 +43,10 @@ export class Store {
   private lastToastId = 0;
   private generation: number | undefined;
   private volatileQueue: Op[] = [];
+  private volatileAttempts = new WeakMap<Op, number>();
+  private pendingSnapshot: SnapshotChange | undefined;
+  private storageTimer: ReturnType<typeof setTimeout> | null = null;
+  private storageBackoffMs = 1000;
   private localUpdate = Promise.resolve<LocalState | undefined>(undefined);
 
   constructor(options: { logoutTimeoutMs?: number } = {}) {
@@ -53,9 +58,10 @@ export class Store {
       signedOut: false,
       logoutPending: false,
       syncBlocked: false,
+      hasVolatileEdits: false,
       sending: false,
       toasts: [],
-      lastMutationAt: null,
+      undoTarget: null,
       retryIn: null,
     };
     if (typeof window !== "undefined") {
@@ -67,9 +73,8 @@ export class Store {
           void this.finishLogout();
           return;
         }
-        // Another tab may have signed out: look at the shared state even when offline.
-        // Without a snapshot, also resume what a failed startup read skipped.
-        void this.updateLocal().then(() => this.sendQueue(this.state.snapshot === null));
+        // Check shared state even offline. When online, also pick up changes from other clients.
+        void this.updateLocal().then(() => this.sendQueue(true));
       });
     }
   }
@@ -82,7 +87,7 @@ export class Store {
   getState = (): StoreState => this.state;
 
   private setState(patch: Partial<StoreState>): void {
-    this.state = { ...this.state, ...patch };
+    this.state = { ...this.state, ...patch, hasVolatileEdits: this.volatileQueue.length > 0 };
     for (const listener of this.listeners) listener();
   }
 
@@ -109,84 +114,122 @@ export class Store {
   }
 
   private updateLocal(change?: LocalChange): Promise<LocalState | undefined> {
-    const update = () => this.applyLocal(change);
+    const update = () => this.applyLocal(change).finally(() => this.scheduleStorageRetry());
     this.localUpdate = this.localUpdate.then(update, update);
     return this.localUpdate;
   }
 
+  private scheduleStorageRetry(): void {
+    if (this.state.signedOut || this.state.syncBlocked || (!this.pendingSnapshot && this.volatileQueue.length === 0)) {
+      if (this.storageTimer) clearTimeout(this.storageTimer);
+      this.storageTimer = null;
+      this.storageBackoffMs = 1000;
+      return;
+    }
+    if (this.storageTimer) return;
+    this.storageTimer = setTimeout(() => {
+      this.storageTimer = null;
+      void this.updateLocal();
+    }, this.storageBackoffMs);
+    this.storageBackoffMs = Math.min(this.storageBackoffMs * 2, 30000);
+  }
+
+  private rememberEdit(op: Op): void {
+    if (!this.volatileQueue.some(entry => entry.op_id === op.op_id)) this.volatileQueue.push(op);
+  }
+
+  private blockSync(change?: LocalChange): void {
+    if (this.state.signedOut) return;
+    // Keep intent private until a transaction verifies the session that made the edit.
+    if (this.generation !== undefined && change && "op" in change) this.rememberEdit(change.op);
+    this.setState({ syncBlocked: true });
+  }
+
   private async applyLocal(change?: LocalChange): Promise<LocalState | undefined> {
     if (this.state.signedOut) return;
+    const last = this.volatileQueue.at(-1);
     if (change && "op" in change) {
       // Retry older memory-only edits in the same transaction as the new edit.
       change = { ...change, precedingOps: this.volatileQueue };
+    } else if (!change && last) {
+      change = { op: last, precedingOps: this.volatileQueue.slice(0, -1) };
     } else if (change?.acked) {
       const acked = change.acked;
       const hasVolatileAck = this.volatileQueue.some(op => acked.includes(op.op_id));
       this.volatileQueue = filterAckedOps(this.volatileQueue, acked);
       change = { ...change, hasVolatileAck };
     }
+    if (change && "op" in change) {
+      change.pendingSnapshot = this.pendingSnapshot;
+      change.attempts = this.volatileAttempts;
+    } else if (!change) {
+      change = this.pendingSnapshot;
+    } else if (this.pendingSnapshot?.acked) {
+      // A newer server result also covers earlier acknowledgements still missing on disk.
+      change = {
+        ...change,
+        acked: [...this.pendingSnapshot.acked, ...(change.acked ?? [])],
+        hasVolatileAck: change.hasVolatileAck || this.pendingSnapshot.hasVolatileAck,
+      };
+    }
     const generation = this.generation;
-    let local: LocalState | null = null;
+    let local: LocalState;
     let db: BasketDB;
     try {
       db = await this.db();
     } catch {
-      // The sign-out marker cannot be checked: fail closed until it can be.
-      if (!this.state.signedOut) this.setState({ syncBlocked: true });
+      this.blockSync(change);
       return;
     }
     try {
       local = await (change ? writeLocal(db, change, generation) : readLocal(db));
+      this.pendingSnapshot = undefined;
     } catch {
       this.resetDb();
       if (!change) {
-        if (!this.state.signedOut) this.setState({ syncBlocked: true });
+        this.blockSync();
         return;
       }
       // Before keeping the change in memory only, make sure no sign-out happened meanwhile.
       try {
-        const check = await readLocal(await this.db());
-        if (check.pendingLogout || (generation !== undefined && generation !== check.generation)) local = check;
+        local = await readLocal(await this.db());
+        if (!this.state.signedOut && !local.pendingLogout && generation === local.generation) {
+          if ("op" in change) this.rememberEdit(change.op);
+          else this.pendingSnapshot = change;
+        }
       } catch {
-        if (!this.state.signedOut) this.setState({ syncBlocked: true });
+        this.blockSync(change);
         return;
       }
     }
     if (this.state.signedOut) return;
-    if (local?.pendingLogout) {
+    if (local.pendingLogout) {
       this.enterPendingLogout();
-      return;
-    }
-    if (local && this.state.syncBlocked) this.setState({ syncBlocked: false });
-    if (!local) {
-      if (!change) return;
-      // IndexedDB can be unavailable. Keep local intent in memory for this tab.
-      if ("op" in change) {
-        const op = change.op;
-        if (this.state.queue.some(queued => queued.op_id === op.op_id)) return;
-        this.volatileQueue.push(op);
-        this.setState({
-          snapshot: rebaseSnapshot(this.state.snapshot ?? emptySnapshot(), [op]),
-          queue: [...this.state.queue, op],
-        });
-      } else {
-        const queue = filterAckedOps(this.state.queue, change.acked ?? []);
-        this.setState({ snapshot: rebaseSnapshot(change.snapshot, queue), queue });
-      }
       return;
     }
     if (generation !== undefined && generation !== local.generation) {
       this.volatileQueue = [];
+      this.pendingSnapshot = undefined;
       this.setState({ snapshot: null, queue: [], signedOut: true, toasts: [], retryIn: null });
       return;
     }
     this.generation = local.generation;
+    if (this.pendingSnapshot) {
+      const projected = projectSnapshot(local.queue, local.operationRevision, this.pendingSnapshot);
+      if (projected) {
+        this.pendingSnapshot.expectedOperationRevision = local.operationRevision;
+        local = { ...local, snapshot: projected.snapshot, queue: projected.queue };
+      } else {
+        this.pendingSnapshot = undefined;
+      }
+    }
+    const base = local.snapshot;
     const queuedIds = new Set(local.queue.map(op => op.op_id));
     this.volatileQueue = this.volatileQueue.filter(op => !queuedIds.has(op.op_id));
     const snapshot = this.volatileQueue.length > 0
-      ? rebaseSnapshot(local.snapshot ?? emptySnapshot(), this.volatileQueue)
-      : local.snapshot;
-    this.setState({ snapshot, queue: [...local.queue, ...this.volatileQueue] });
+      ? rebaseSnapshot(base ?? emptySnapshot(), this.volatileQueue)
+      : base;
+    this.setState({ snapshot, queue: [...local.queue, ...this.volatileQueue], syncBlocked: false });
     return local;
   }
 
@@ -218,10 +261,11 @@ export class Store {
     this.setState({ online: false });
   }
 
-  pushToast(message: string): void {
+  pushToast(message: string, persistent = false): void {
     this.lastToastId += 1;
     const id = `t${this.lastToastId}`;
     this.setState({ toasts: [...this.state.toasts, { id, message }] });
+    if (persistent) return;
     setTimeout(() => {
       this.setState({ toasts: this.state.toasts.filter(t => t.id !== id) });
     }, 4000);
@@ -236,21 +280,57 @@ export class Store {
     const withId: Op = { ...op, op_id: op.op_id ?? ulid() } as Op;
     await this.updateLocal({ op: withId });
     if (this.state.signedOut) return;
-    this.setState({ lastMutationAt: withId.type === "set_time_zone" ? null : Date.now() });
+    this.setState({ undoTarget: this.state.syncBlocked || withId.type === "set_time_zone" ? null : withId.op_id });
     void this.sendQueue();
+  }
+
+  private prepareVolatileBatch(batch: Op[]): string[] {
+    const now = Date.now();
+    const expired: string[] = [];
+    for (const op of batch) {
+      const first = this.volatileAttempts.get(op);
+      if (first !== undefined && now - first > RECEIPT_WINDOW_MS) expired.push(op.op_id);
+    }
+    if (expired.length === 0) {
+      for (const op of batch) {
+        if (!this.volatileAttempts.has(op)) this.volatileAttempts.set(op, now);
+      }
+    }
+    return expired;
   }
 
   private async syncQueue(refresh: boolean): Promise<void> {
     if (this.state.signedOut || !this.state.online) return;
     const local = await this.updateLocal();
     if (this.state.signedOut || this.state.syncBlocked || !this.state.online) return;
-    if (this.state.queue.length === 0 && refresh) {
+    // An empty send must not cancel a failed refresh without obtaining a snapshot.
+    if (this.state.queue.length === 0 && (refresh || this.state.retryIn !== null)) {
       const snapshot = await getSnapshot();
       if (this.state.signedOut) return;
       await this.updateLocal({ snapshot, expectedOperationRevision: local?.operationRevision });
     }
     while (!this.state.signedOut && !this.state.syncBlocked && this.state.online && this.state.queue.length > 0) {
-      const [batch] = batchOps(this.state.queue, BATCH);
+      if (this.generation === undefined) return;
+      // Memory-only edits follow the durable queue. Prepare them separately so a
+      // failed IndexedDB transaction cannot start their receipt window.
+      const durable = this.state.queue.length - this.volatileQueue.length;
+      const batch = this.state.queue.slice(0, durable ? Math.min(durable, BATCH) : BATCH);
+      const expired = durable
+        ? await prepareBatch(await this.db(), batch.map(op => op.op_id), this.generation, Date.now())
+        : this.prepareVolatileBatch(batch);
+      if (this.state.signedOut || this.state.syncBlocked || !this.state.online) return;
+      if (!expired) {
+        await this.updateLocal();
+        continue;
+      }
+      if (expired.length > 0) {
+        const snapshot = await getSnapshot();
+        await this.updateLocal({ snapshot, acked: expired });
+        if (this.state.signedOut || this.state.syncBlocked) return;
+        if (this.state.undoTarget && expired.includes(this.state.undoTarget)) this.setState({ undoTarget: null });
+        this.pushToast("Some edits were first sent over 30 days ago. Check your lists and re-enter any missing changes.", true);
+        continue;
+      }
       const response = await postOps(batch);
       if (this.state.signedOut) return;
       const acked = response.results.map(result => result.op_id);
@@ -258,6 +338,7 @@ export class Store {
       await this.updateLocal({ snapshot: response.snapshot, acked });
       if (this.state.signedOut) return;
       for (const result of response.results) {
+        if (!result.ok && result.op_id === this.state.undoTarget) this.setState({ undoTarget: null });
         if (!result.ok && result.error) this.pushToast(result.error.message);
       }
     }
@@ -321,6 +402,8 @@ export class Store {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.volatileQueue = [];
+    this.pendingSnapshot = undefined;
+    this.scheduleStorageRetry();
     this.setState({ signedOut: true, logoutPending: true, syncBlocked: false, snapshot: null, queue: [], toasts: [], retryIn: null });
     if (retry && this.state.online) void this.finishLogout();
   }

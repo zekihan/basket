@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { beforeEach, test } from "node:test";
+import { beforeEach, test, type TestContext } from "node:test";
 import "fake-indexeddb/auto";
 import { clearLocal, openBasketDB, readLocal, writeLocal } from "../src/data/db.ts";
 import { applyOp, emptySnapshot } from "../src/data/logic.ts";
@@ -56,6 +56,156 @@ function synced(store: Store): Promise<void> {
       unsubscribe();
       resolve();
     });
+  });
+}
+
+function abortTransactions(t: TestContext, fail: (mode?: IDBTransactionMode) => boolean) {
+  const transaction = IDBDatabase.prototype.transaction;
+  t.mock.method(IDBDatabase.prototype, "transaction", function (this: IDBDatabase, ...args: Parameters<IDBDatabase["transaction"]>) {
+    const tx = transaction.apply(this, args);
+    if (fail(args[1])) queueMicrotask(() => tx.abort());
+    return tx;
+  });
+}
+
+test("retries memory-only edits while offline and clears the warning after persistence", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store } = offlineTab();
+  await store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  await store.enqueue(first);
+  await store.enqueue(second);
+  assert.equal(store.getState().hasVolatileEdits, true);
+  assert.deepEqual(items(store), ["coffee", "filters"]);
+
+  const db = await openBasketDB();
+  assert.deepEqual((await readLocal(db)).queue, []);
+  failing = false;
+  const saved = signal();
+  const unsubscribe = store.subscribe(() => {
+    if (!store.getState().hasVolatileEdits) saved.resolve();
+  });
+  t.mock.timers.tick(1000);
+  await saved.promise;
+  unsubscribe();
+  assert.deepEqual((await readLocal(db)).queue, [first, second]);
+  db.close();
+  const reload = offlineTab();
+  await reload.store.startup();
+  assert.deepEqual(items(reload.store), ["coffee", "filters"]);
+});
+
+test("retries an offline purchase against a snapshot that could only be loaded in memory", async t => {
+  const tab = offlineTab();
+  await tab.store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  t.mock.method(globalThis, "fetch", async () => Response.json(serverSnapshot));
+  await tab.reconnect();
+  tab.events.dispatchEvent(new Event("offline"));
+  assert.deepEqual(tab.store.getState().snapshot, serverSnapshot);
+
+  const buy: Op = { type: "mark_bought", op_id: first.op_id, id: "tea", purchase_id: "sale" };
+  await tab.store.enqueue(buy);
+  assert.equal(tab.store.getState().snapshot?.purchases.length, 1);
+  failing = false;
+  await tab.store.recheck();
+  const reload = offlineTab();
+  await reload.store.startup();
+  assert.deepEqual(reload.store.getState().queue, [buy]);
+  assert.equal(reload.store.getState().snapshot?.items[0].status, "bought");
+  assert.equal(reload.store.getState().snapshot?.purchases.length, 1);
+});
+
+test("a recovered storage write keeps the latest downloaded list over an older cache", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const db = await openBasketDB();
+  await writeLocal(db, { snapshot: applyOp(emptySnapshot(), first) });
+  db.close();
+  const tab = offlineTab();
+  await tab.store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  t.mock.method(globalThis, "fetch", async () => Response.json(serverSnapshot));
+  await tab.reconnect();
+  tab.events.dispatchEvent(new Event("offline"));
+  assert.deepEqual(items(tab.store), ["tea"]);
+  const buy: Op = { type: "mark_bought", op_id: second.op_id, id: "tea", purchase_id: "sale" };
+  await tab.store.enqueue(buy);
+  assert.deepEqual(items(tab.store), ["tea"]);
+  assert.equal(tab.store.getState().snapshot?.purchases.length, 1);
+  failing = false;
+  await tab.store.recheck();
+  const reload = offlineTab();
+  await reload.store.startup();
+  assert.deepEqual(reload.store.getState().queue, [buy]);
+  assert.deepEqual(items(reload.store), ["tea"]);
+  assert.equal(reload.store.getState().snapshot?.purchases.length, 1);
+});
+
+test("a failed download write yields to a newer snapshot saved by another tab", async t => {
+  const tab = offlineTab();
+  await tab.store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  t.mock.method(globalThis, "fetch", async () => Response.json(serverSnapshot));
+  await tab.reconnect();
+  tab.events.dispatchEvent(new Event("offline"));
+  assert.deepEqual(items(tab.store), ["tea"]);
+  failing = false;
+  const db = await openBasketDB();
+  await writeLocal(db, { snapshot: applyOp(emptySnapshot(), first) });
+  db.close();
+  await tab.store.enqueue(second);
+  assert.deepEqual(items(tab.store), ["coffee", "filters"]);
+});
+
+test("retries a failed acknowledgement write without reapplying a purchase", async t => {
+  const db = await openBasketDB();
+  await writeLocal(db, { snapshot: serverSnapshot });
+  db.close();
+  const tab = offlineTab();
+  await tab.store.startup();
+  const buy: Op = { type: "mark_bought", op_id: second.op_id, id: "tea", purchase_id: "sale" };
+  await tab.store.enqueue(buy);
+  let failing = false;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  t.mock.method(globalThis, "fetch", async () => {
+    failing = true;
+    return Response.json({ snapshot: applyOp(serverSnapshot, buy), results: [{ op_id: buy.op_id, ok: true }] });
+  });
+  await tab.reconnect();
+  tab.events.dispatchEvent(new Event("offline"));
+  assert.deepEqual(tab.store.getState().queue, []);
+  assert.equal(tab.store.getState().snapshot?.purchases.length, 1);
+  failing = false;
+  await tab.store.enqueue(first);
+  const reload = offlineTab();
+  await reload.store.startup();
+  assert.deepEqual(reload.store.getState().queue, [first]);
+  assert.equal(reload.store.getState().snapshot?.purchases.length, 1);
+});
+
+for (const signedOut of [false, true]) {
+  test(`an edit blocked by a failed storage check stays with its original session (signed out: ${signedOut})`, async t => {
+    const { store } = offlineTab();
+    await store.startup();
+    let failing = true;
+    abortTransactions(t, () => failing);
+    await store.enqueue(first);
+    assert.equal(store.getState().syncBlocked, true);
+    assert.equal(store.getState().undoTarget, null);
+    assert.deepEqual(store.getState().queue, []);
+
+    failing = false;
+    const db = await openBasketDB();
+    if (signedOut) await clearLocal(db);
+    await store.recheck();
+    assert.deepEqual((await readLocal(db)).queue, signedOut ? [] : [first]);
+    assert.equal(store.getState().signedOut, signedOut);
+    assert.equal(store.getState().hasVolatileEdits, false);
+    db.close();
   });
 }
 
@@ -120,6 +270,203 @@ test("reapplies edits queued during a reconnect refresh before sending them in o
   assert.deepEqual(tab.store.getState().snapshot, committed);
 });
 
+for (const trigger of ["resume", "resume after failure", "empty send after failure"]) {
+  test(`refreshes cached lists on ${trigger}`, { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const cached = applyOp(emptySnapshot(), first);
+    const db = await openBasketDB();
+    await writeLocal(db, { snapshot: cached });
+    db.close();
+
+    const doc = Object.assign(new EventTarget(), { visibilityState: "hidden" });
+    Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
+    Object.assign(globalThis, { window: new EventTarget(), document: doc });
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "window");
+      Reflect.deleteProperty(globalThis, "document");
+    });
+    let calls = 0;
+    const failFirst = trigger !== "resume";
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      assert.equal(url, "/api/snapshot");
+      calls++;
+      if (calls === 1 && failFirst) throw new TypeError("temporary outage");
+      return Response.json(calls === 1 ? cached : serverSnapshot);
+    });
+
+    const store = new Store();
+    await store.startup();
+    assert.equal(store.getState().retryIn, failFirst ? 1000 : null);
+    assert.deepEqual(store.getState().snapshot, cached);
+    if (trigger.startsWith("resume")) {
+      const started = signal();
+      const unsubscribe = store.subscribe(() => {
+        if (store.getState().sending) started.resolve();
+      });
+      doc.visibilityState = "visible";
+      doc.dispatchEvent(new Event("visibilitychange"));
+      await started.promise;
+      unsubscribe();
+      if (store.getState().sending) await synced(store);
+    } else {
+      await store.sendQueue();
+    }
+    t.mock.timers.tick(60000);
+    if (store.getState().sending) await synced(store);
+    assert.equal(calls, 2);
+    assert.equal(store.getState().retryIn, null);
+    assert.deepEqual(store.getState().snapshot, serverSnapshot);
+  });
+}
+
+for (const expired of [false, true]) {
+  test(`an unconfirmed operation is retried only through day 30 (expired: ${expired})`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const day = 24 * 60 * 60 * 1000;
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const original = offlineTab();
+    await original.store.startup();
+    await original.store.enqueue(first);
+    const sent: Op[][] = [];
+    let remote = emptySnapshot();
+    t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+      if (url === "/api/snapshot") return Response.json(remote);
+      const { ops } = JSON.parse(String(options.body)) as { ops: Op[] };
+      sent.push(ops);
+      if (sent.length <= 2) throw new TypeError("response lost after commit");
+      for (const op of ops) remote = applyOp(remote, op);
+      return Response.json({ snapshot: remote, results: ops.map(op => ({ op_id: op.op_id, ok: true })) });
+    });
+
+    // First submission is always allowed, even after a long offline period.
+    now += 40 * day;
+    await original.reconnect();
+    now += 20 * day;
+    await original.store.sendQueue();
+    assert.deepEqual(sent, [[first], [first]]);
+    original.events.dispatchEvent(new Event("offline"));
+    await original.store.enqueue(second);
+
+    // Another client removed the first item after its add was committed.
+    // Reloading and retrying must not restart the receipt lifetime.
+    now += 10 * day + (expired ? 1000 : 0);
+    const reopened = offlineTab();
+    await reopened.store.startup();
+    await reopened.reconnect();
+    assert.deepEqual(sent[2], expired ? [second] : [first, second]);
+    assert.deepEqual(reopened.store.getState().queue, []);
+    if (expired) {
+      assert.deepEqual(items(reopened.store), ["filters"]);
+      assert.match(reopened.store.getState().toasts[0].message, /30 days/);
+    }
+  });
+}
+
+test("keeps expired attempts until a fresh snapshot can replace the projection", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const tab = offlineTab();
+  await tab.store.startup();
+  await tab.store.enqueue(first);
+  let restored = false;
+  const fetch = t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (!restored) throw new TypeError("connection lost");
+    assert.equal(url, "/api/snapshot");
+    return Response.json(serverSnapshot);
+  });
+  await tab.reconnect();
+  now += 31 * 24 * 60 * 60 * 1000;
+  await tab.store.sendQueue();
+  assert.deepEqual(tab.store.getState().queue, [first]);
+  assert.deepEqual(items(tab.store), ["coffee"]);
+  restored = true;
+  await tab.store.sendQueue();
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), ["/api/ops", "/api/snapshot", "/api/snapshot"]);
+  assert.deepEqual(tab.store.getState().queue, []);
+  assert.deepEqual(items(tab.store), ["tea"]);
+  assert.equal(tab.store.getState().undoTarget, null);
+});
+
+test("does not post a durable edit when recording the attempt failed", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tab = offlineTab();
+  await tab.store.startup();
+  await tab.store.enqueue(first);
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    snapshot: applyOp(serverSnapshot, first), results: [{ op_id: first.op_id, ok: true }],
+  }));
+  await tab.reconnect();
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.deepEqual(tab.store.getState().queue, [first]);
+  failing = false;
+  await tab.store.sendQueue();
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.deepEqual(tab.store.getState().queue, []);
+});
+
+test("saving a previously sent memory-only edit preserves its initial receipt window", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const tab = offlineTab();
+  await tab.store.startup();
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  await tab.store.enqueue(first);
+  const fetch = t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === "/api/ops") throw new TypeError("lost reply");
+    return Response.json(serverSnapshot);
+  });
+  await tab.reconnect();
+  assert.equal(tab.store.getState().hasVolatileEdits, true);
+  tab.events.dispatchEvent(new Event("offline"));
+  now += 20 * 24 * 60 * 60 * 1000;
+  failing = false;
+  await tab.store.recheck();
+  assert.equal(tab.store.getState().hasVolatileEdits, false);
+  const reopened = offlineTab();
+  await reopened.store.startup();
+  now += 11 * 24 * 60 * 60 * 1000;
+  await reopened.reconnect();
+  assert.deepEqual(fetch.mock.calls.map(call => call.arguments[0]), ["/api/ops", "/api/snapshot"]);
+  assert.deepEqual(items(reopened.store), ["tea"]);
+  assert.match(reopened.store.getState().toasts[0].message, /30 days/);
+});
+
+test("a failed batch preparation cannot expire an unsent memory-only edit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const tab = offlineTab();
+  await tab.store.startup();
+  await tab.store.enqueue(first);
+  let failing = true;
+  abortTransactions(t, mode => failing && mode === "readwrite");
+  await tab.store.enqueue(second);
+  assert.equal(tab.store.getState().hasVolatileEdits, true);
+  const sent: Op[] = [];
+  let remote = emptySnapshot();
+  t.mock.method(globalThis, "fetch", async (url: string, options: RequestInit) => {
+    if (url === "/api/snapshot") return Response.json(remote);
+    const { ops } = JSON.parse(String(options.body)) as { ops: Op[] };
+    sent.push(...ops);
+    remote = ops.reduce(applyOp, remote);
+    return Response.json({ snapshot: remote, results: ops.map(op => ({ op_id: op.op_id, ok: true })) });
+  });
+  await tab.reconnect();
+  assert.deepEqual(sent, []);
+  now += 31 * 24 * 60 * 60 * 1000;
+  failing = false;
+  await tab.store.sendQueue();
+  assert.deepEqual(sent, [first, second]);
+  assert.deepEqual(items(tab.store), ["coffee", "filters"]);
+  assert.deepEqual(tab.store.getState().toasts, []);
+});
+
 for (const [description, failedWrites] of [
   ["sends an operation kept in memory before the next persisted operation", 1],
   ["sends two operations in order when both persist", 0],
@@ -128,15 +475,11 @@ for (const [description, failedWrites] of [
   test(description, { timeout: 5000 }, async t => {
     const tab = offlineTab();
     await tab.store.startup();
-    const transaction = IDBDatabase.prototype.transaction;
     let failuresRemaining: number = failedWrites;
-    t.mock.method(IDBDatabase.prototype, "transaction", function (this: IDBDatabase, ...args: Parameters<IDBDatabase["transaction"]>) {
-      const tx = transaction.apply(this, args);
-      if (args[1] === "readwrite" && failuresRemaining > 0) {
-        failuresRemaining--;
-        queueMicrotask(() => tx.abort());
-      }
-      return tx;
+    abortTransactions(t, mode => {
+      if (mode !== "readwrite" || failuresRemaining === 0) return false;
+      failuresRemaining--;
+      return true;
     });
     const edit: Op = { op_id: second.op_id, type: "update_item", id: first.id, fields: { title: "dark roast" } };
     const sent: Op[] = [];

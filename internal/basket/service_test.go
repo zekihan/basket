@@ -313,6 +313,15 @@ func TestRecurrenceOnDerivedArchiveComesDue(t *testing.T) {
 		*got.DueDate != "2026-12-01" {
 		t.Fatalf("item = %+v", got)
 	}
+
+	mustApply(t, fx.svc, opFromJSON(t, fmt.Sprintf(
+		`{"type":"update_item","id":%q,"fields":{"recurring_days":null}}`, item.ID,
+	)))
+
+	got = toolGet(t, fx.svc, item.ID).Item
+	if got.Status != StatusArchived || got.Due || got.DueDate != nil {
+		t.Fatalf("cleared recurrence = %+v", got)
+	}
 }
 
 func TestRecurrenceAndTimeZone(t *testing.T) {
@@ -468,6 +477,75 @@ func TestUndoChecksPurchasesAndVersion(t *testing.T) {
 
 	_, err = fx.svc.Undo(t.Context(), ActorPWA)
 	requireError(t, err, CodeConflict, "Coffee")
+}
+
+func TestUndoTargetsTheRequestedChange(t *testing.T) {
+	t.Parallel()
+
+	fx := setup(t)
+	removed := toolAdd(t, fx.svc, "Tea")
+	first := opFromJSON(t, fmt.Sprintf(
+		`{"type":"add_item","id":%q,"fields":{"title":"Coffee"}}`, ulid.Make(),
+	))
+	mustApply(t, fx.svc, first)
+
+	undo := func(target string) Op {
+		return opFromJSON(t, fmt.Sprintf(`{"type":"undo","target_op_id":%q}`, target))
+	}
+	edit := opFromJSON(t, fmt.Sprintf(
+		`{"type":"update_item","id":%q,"fields":{"quantity":2}}`, removed.ID,
+	))
+
+	_, err := fx.svc.RemoveItem(t.Context(), FindItemInput{ID: &removed.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	results := apply(t, fx.svc, ActorPWA, edit, undo(edit.OpID))
+	requireError(t, results[0].Error, CodeNotFound, "id")
+
+	if got := toolGet(t, fx.svc, first.ID); got.Item.Title != "Coffee" {
+		t.Fatalf("undo changed the unrelated item: %+v", got)
+	}
+
+	requireError(t, results[1].Error, CodeConflict, "undo")
+
+	// A different PWA tab may have edited the very same item since the prompt appeared.
+	next := opFromJSON(t, fmt.Sprintf(
+		`{"type":"update_item","id":%q,"fields":{"quantity":3}}`, first.ID,
+	))
+	mustApply(t, fx.svc, next)
+	requireError(t, apply(t, fx.svc, ActorPWA, undo(first.OpID))[0].Error, CodeConflict, "undo")
+
+	revert := undo(next.OpID)
+	mustApply(t, fx.svc, revert)
+
+	if got := toolGet(t, fx.svc, first.ID); got.Item.Quantity != 1 {
+		t.Fatalf("targeted undo = %+v", got)
+	}
+
+	mustApply(t, fx.svc, undo(revert.OpID))
+
+	if got := toolGet(t, fx.svc, first.ID); got.Item.Quantity != 3 {
+		t.Fatalf("targeted redo = %+v", got)
+	}
+}
+
+func TestInvalidUndoTargetNeverFallsBackToLatest(t *testing.T) {
+	t.Parallel()
+
+	fx := setup(t)
+	first := opFromJSON(t, fmt.Sprintf(
+		`{"type":"add_item","id":%q,"fields":{"title":"Tea"}}`, ulid.Make(),
+	))
+	mustApply(t, fx.svc, first)
+
+	for _, target := range []string{`""`, "null", `"unknown"`} {
+		undo := opFromJSON(t, fmt.Sprintf(`{"type":"undo","target_op_id":%s}`, target))
+		requireError(t, apply(t, fx.svc, ActorPWA, undo)[0].Error, CodeInvalid, "target_op_id")
+	}
+
+	toolGet(t, fx.svc, first.ID)
 }
 
 func TestPruningAndSnapshotActor(t *testing.T) {

@@ -5,8 +5,8 @@ import { emptySnapshot } from "../src/data/logic.ts";
 import { Store } from "../src/data/store.ts";
 
 const offersUndo = (store: Store) => {
-  const { snapshot, lastMutationAt } = store.getState();
-  return Boolean(snapshot?.can_undo && lastMutationAt !== null);
+  const { snapshot, undoTarget } = store.getState();
+  return Boolean(snapshot?.can_undo && undoTarget !== null);
 };
 
 async function settle(store: Store) {
@@ -41,9 +41,9 @@ for (const online of [false, true]) {
     const store = await tab(t, online);
     await store.enqueue({ op_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW", type: "set_time_zone", time_zone: "UTC" });
     await store.enqueue({ op_id: "01ARZ3NDEKTSV4RRFFQ69G5FAX", type: "add_item", id: "milk", fields: { title: "Milk" } });
-    assert.notEqual(store.getState().lastMutationAt, null);
+    assert.equal(store.getState().undoTarget, "01ARZ3NDEKTSV4RRFFQ69G5FAX");
     await store.enqueue({ op_id: "01ARZ3NDEKTSV4RRFFQ69G5FAY", type: "set_time_zone", time_zone: "Europe/Istanbul" });
-    assert.equal(store.getState().lastMutationAt, null);
+    assert.equal(store.getState().undoTarget, null);
     await settle(store);
   });
 }

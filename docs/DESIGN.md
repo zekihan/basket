@@ -124,6 +124,8 @@ online only.
 
 `mark_bought` sets `status = bought` and logs a purchase. Price and store are
 optional; a purchase without them still records the date.
+The PWA queues the quantity shown and the calendar day in the owner's time
+zone at check-off, so later edits or a delayed sync cannot change the purchase.
 
 Only shopping items can recur. Setting `recurring_days` on a wishlist item is
 rejected, and moving a recurring item to the wishlist clears `recurring_days`.
@@ -151,8 +153,9 @@ PWA's undo only sees PWA changes. Neither can undo the other's last action.
 `undo` reverts the most recent MCP change if every row it touched still has the
 version that change produced. Otherwise it refuses and names the item that has
 changed since. Undo is itself logged and can be undone: undoing twice
-re-applies the change. The PWA has its own undo snackbar for its last action,
-with the same version check.
+re-applies the change. The PWA's undo snackbar targets the operation that
+opened it, with the same version check. If the edit failed or another PWA
+change superseded it, Undo leaves the previous change alone.
 
 ## 6. Screens
 
@@ -224,11 +227,22 @@ browsers, not worth an IndexedDB lock protocol.
 The service worker caches the app shell only. The client keeps the last item
 and purchase snapshot in IndexedDB and renders from it. Mutations are queued as
 operations with a client-generated `op_id`, applied optimistically, and sent in
-order with `POST /api/ops`. The server records applied `op_id`s, so a resend is
-a no-op. Conflicts resolve per field, last write wins by server arrival; a
+order with `POST /api/ops`. The server records results for 30 days, so a
+resend in that window changes nothing. Conflicts resolve per field, last write wins by server arrival; a
 delete wins over any edit of the same item, earlier or later. There is no
 conflict UI. After every send the client
 replaces its snapshot with the server's.
+
+The PWA records the first send attempt in the queue. An edit that has never
+been sent can wait offline indefinitely. After 30 days an unconfirmed attempt
+could repeat an edit or recreate a deleted item. The PWA refreshes the
+snapshot, retires those attempts, and keeps a warning visible until dismissed
+so the owner can check for missing changes. It keeps the queue if refresh fails.
+
+If IndexedDB cannot save an edit, the tab warns that closing it can lose
+changes and retries storage even offline. A failed session check keeps the
+edit hidden until the same session is confirmed. Signing out discards those
+edits along with the persisted queue.
 
 ### Agent access (MCP)
 

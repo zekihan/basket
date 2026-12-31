@@ -12,6 +12,7 @@ import {
   linkify,
   openItems,
   parseTRYMinor,
+  purchaseDate,
   rebaseSnapshot,
   splitQuickAdd,
   ulid,
@@ -119,6 +120,37 @@ describe("parseTRYMinor", () => {
     assert.equal(parseTRYMinor("1299.90"), 129990);
     assert.equal(parseTRYMinor("1299"), 129900);
   });
+  test("matches the server's grouped amounts and integer kuruş limit", () => {
+    assert.equal(parseTRYMinor("1.299"), 129900);
+    assert.equal(parseTRYMinor("1,299"), 129900);
+    assert.equal(parseTRYMinor("1,299.90"), 129990);
+    assert.equal(parseTRYMinor("12.345.678,9"), 1234567890);
+    assert.equal(parseTRYMinor("100,000,000.00"), 10000000000);
+    assert.equal(parseTRYMinor("\u0085 0,05\uFEFF"), 5);
+    for (const input of ["1.299.90", "1,00.00", "0,125", "1 299", "100.000.000,01", "1,9999", "1."]) {
+      assert.equal(parseTRYMinor(input), null, input);
+    }
+  });
+  test("projects grouped target and purchase prices in the same units as a server snapshot", () => {
+    const added = applyOp(snapshot([]), {
+      op_id: "01", type: "add_item", id: "item", fields: { title: "Tea", target_price: "1.299" },
+    });
+    assert.equal(added.items[0].target_price_minor, 129900);
+    assert.equal(added.items[0].target_price, "1.299,00");
+    const bought = rebaseSnapshot(added, [
+      { op_id: "02", type: "update_item", id: "item", fields: { target_price: "1,299.90" } },
+      { op_id: "03", type: "mark_bought", id: "item", purchase_id: "p1", price: "1,299" },
+    ]);
+    assert.equal(bought.items[0].target_price_minor, 129990);
+    assert.equal(bought.items[0].target_price, "1.299,90");
+    assert.equal(bought.purchases[0].price_minor, 129900);
+    assert.equal(bought.purchases[0].price, "1.299,00");
+    const updated = applyOp(bought, {
+      op_id: "04", type: "add_purchase_details", purchase_id: "p1", price: "1,299.90",
+    });
+    assert.equal(updated.purchases[0].price_minor, 129990);
+    assert.equal(updated.purchases[0].price, "1.299,90");
+  });
   test("round-trips through format", () => {
     assert.equal(formatTRYMinor(129990), "1.299,90");
     assert.equal(formatTRYMinor(null), null);
@@ -127,6 +159,14 @@ describe("parseTRYMinor", () => {
     assert.equal(parseTRYMinor(""), null);
     assert.equal(parseTRYMinor("abc"), null);
   });
+});
+
+test("purchase date uses the owner's current day even when the cached day is stale", () => {
+  const cached = snapshot([]);
+  const instant = Date.parse("2026-12-31T22:30:00Z");
+  assert.equal(purchaseDate(cached, instant), "2027-01-01");
+  assert.equal(purchaseDate({ ...cached, time_zone: "America/New_York" }, instant), "2026-12-31");
+  assert.equal(purchaseDate({ ...cached, time_zone: "Unknown/Zone" }, instant), cached.today);
 });
 
 describe("applyOp", () => {
@@ -299,6 +339,33 @@ for (const [mode, apply] of [
       assert.equal(cleared.items[0].last_purchase_date, null);
       assert.equal(cleared.items[0].due_date, null);
       assert.deepEqual(dueAgainItems(cleared), []);
+    });
+
+    test("auto-archives only after 30 days when recurrence is removed", () => {
+      for (const [last, status] of [["2026-10-24", "archived"], ["2026-10-25", "bought"]] as const) {
+        const s = boughtMilk(["p1", last]);
+        s.items[0] = { ...recurringMilk, last_purchase_date: last };
+        for (const fields of [{ recurring_days: null }, { list: "wishlist" }] as const) {
+          const next = apply(s, [{ op_id: "01", type: "update_item", id: "milk", fields }]);
+          assert.equal(next.items[0].status, status);
+          assert.equal(next.items[0].due_date, null);
+          assert.deepEqual(dueAgainItems(next), []);
+        }
+        const stillRecurring = apply(s, [{ op_id: "01", type: "update_item", id: "milk", fields: { notes: "note" } }]);
+        assert.equal(stillRecurring.items[0].status, "bought");
+        assert.equal(stillRecurring.items[0].due, true);
+      }
+    });
+
+    test("auto-archives when removing the newest purchase exposes an older purchase", () => {
+      const s = boughtMilk(["p1", "2026-11-01"], ["p2", "2026-10-24"]);
+      const next = apply(s, [
+        { op_id: "01", type: "update_item", id: "milk", fields: { recurring_days: null } },
+        { op_id: "02", type: "delete_purchase", purchase_id: "p1" },
+      ]);
+      assert.equal(next.items[0].last_purchase_date, "2026-10-24");
+      assert.deepEqual(boughtItems(next), []);
+      assert.deepEqual(archivedItems(next).map(it => it.id), ["milk"]);
     });
 
     test("mark_bought uses the latest calendar date even when a new purchase is backdated", () => {

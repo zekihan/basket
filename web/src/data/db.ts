@@ -6,7 +6,7 @@ import { emptySnapshot, rebaseSnapshot } from "./logic.ts";
 export interface BasketDBSchema extends DBSchema {
   meta: { key: string; value: { generation?: number; operationRevision?: number; pendingLogout?: boolean } };
   snapshot: { key: string; value: Snapshot };
-  queue: { key: string; value: { op: Op; seq: number } };
+  queue: { key: string; value: { op: Op; seq: number; firstAttempt?: number } };
 }
 
 export type BasketDB = IDBPDatabase<BasketDBSchema>;
@@ -20,13 +20,21 @@ export interface LocalState {
   pendingLogout?: true;
 }
 
+export interface SnapshotChange {
+  snapshot: Snapshot;
+  acked?: string[];
+  hasVolatileAck?: boolean;
+  expectedOperationRevision?: number;
+}
+
 export type LocalChange =
-  | { op: Op; precedingOps?: readonly Op[] }
-  | { snapshot: Snapshot; acked?: string[]; hasVolatileAck?: boolean; expectedOperationRevision?: number };
+  | { op: Op; precedingOps?: readonly Op[]; pendingSnapshot?: SnapshotChange; attempts?: WeakMap<Op, number> }
+  | SnapshotChange;
 
 const NAME = "basket";
 const KEY = "state";
 const STORES = ["meta", "snapshot", "queue"] as const;
+export const RECEIPT_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 export function openBasketDB(onClose?: () => void): Promise<BasketDB> {
   // Version 1 tabs replace the entire queue. Close those connections on upgrade.
@@ -69,6 +77,17 @@ async function transactLocal(db: BasketDB, change?: LocalChange, expectedGenerat
   }
 }
 
+// Use the same acceptance rules for failed writes held in memory and for durable snapshots.
+export function projectSnapshot(queue: Op[], revision: number, change: SnapshotChange) {
+  if (change.expectedOperationRevision !== undefined && change.expectedOperationRevision !== revision) return null;
+  const acked = new Set(change.acked);
+  const acknowledged = queue.filter(op => acked.has(op.op_id));
+  // A second sender may already have committed the batch in browsers without Web Locks.
+  if (change.acked && acknowledged.length === 0 && !change.hasVolatileAck) return null;
+  const remaining = queue.filter(op => !acked.has(op.op_id));
+  return { acknowledged, queue: remaining, snapshot: rebaseSnapshot(change.snapshot, remaining) };
+}
+
 async function updateTransaction(
   tx: IDBPTransaction<BasketDBSchema, typeof STORES, "readonly"> | IDBPTransaction<BasketDBSchema, typeof STORES, "readwrite">,
   change?: LocalChange,
@@ -92,44 +111,64 @@ async function updateTransaction(
   if (tx.mode === "readwrite" && change && (expectedGeneration === undefined || expectedGeneration === generation)) {
     const queueStore = tx.objectStore("queue");
     const snapshotStore = tx.objectStore("snapshot");
+    const received = "op" in change ? change.pendingSnapshot : change;
+    const projected = received && projectSnapshot(queue, operationRevision, received);
+    if (projected) {
+      queue = projected.queue;
+      snapshot = projected.snapshot;
+      // A delayed retry must yield to a newer download or acknowledgement from another tab.
+      operationRevision += 1;
+      await tx.objectStore("meta").put({ ...meta, generation, operationRevision }, KEY);
+      await Promise.all(projected.acknowledged.map(op => queueStore.delete(op.op_id)));
+    }
+    let saveSnapshot = !!projected;
     if ("op" in change) {
       const queuedIds = new Set(queue.map(op => op.op_id));
       const additions: Op[] = [];
       let seq = entries.at(-1)?.seq ?? 0;
       for (const op of [...(change.precedingOps ?? []), change.op]) {
         if (queuedIds.has(op.op_id)) continue;
-        await queueStore.add({ op, seq: ++seq });
+        await queueStore.add({ op, seq: ++seq, firstAttempt: change.attempts?.get(op) });
         queuedIds.add(op.op_id);
         additions.push(op);
         queue.push(op);
       }
       if (additions.length > 0) {
         snapshot = rebaseSnapshot(snapshot ?? emptySnapshot(), additions);
-        await snapshotStore.put(snapshot, KEY);
-      }
-    } else {
-      const acked = new Set(change.acked);
-      const acknowledged = queue.filter(op => acked.has(op.op_id));
-      // Another sender can have committed the whole batch in browsers without Web Locks.
-      // A refresh must also yield to operation responses committed while it was in flight.
-      const acceptSnapshot = change.acked
-        ? acknowledged.length > 0 || change.hasVolatileAck
-        : (change.expectedOperationRevision ?? operationRevision) === operationRevision;
-      if (acceptSnapshot) {
-        queue = queue.filter(op => !acked.has(op.op_id));
-        snapshot = rebaseSnapshot(change.snapshot, queue);
-        if (change.acked) {
-          operationRevision += 1;
-          await tx.objectStore("meta").put({ ...meta, generation, operationRevision }, KEY);
-        }
-        await Promise.all([
-          ...acknowledged.map(op => queueStore.delete(op.op_id)),
-          snapshotStore.put(snapshot, KEY),
-        ]);
+        saveSnapshot = true;
       }
     }
+    if (saveSnapshot && snapshot) await snapshotStore.put(snapshot, KEY);
   }
   return { snapshot, queue, generation, operationRevision };
+}
+
+/**
+ * Record the first attempt before posting. Return null for a stale batch.
+ * If any receipts expired, reconcile them before starting other edits.
+ */
+export async function prepareBatch(db: BasketDB, ids: string[], generation: number, now: number): Promise<string[] | null> {
+  const tx = db.transaction(["meta", "queue"], "readwrite");
+  async function record() {
+    const queue = tx.objectStore("queue");
+    const [meta, entries] = await Promise.all([
+      tx.objectStore("meta").get(KEY),
+      Promise.all(ids.map(id => queue.get(id))),
+    ]);
+    if (meta?.pendingLogout || (meta?.generation ?? 0) !== generation) return null;
+    const expired: string[] = [];
+    for (const entry of entries) {
+      if (!entry) return null;
+      if (entry.firstAttempt !== undefined && now - entry.firstAttempt > RECEIPT_WINDOW_MS) expired.push(entry.op.op_id);
+    }
+    if (expired.length === 0) {
+      await Promise.all(entries.map(entry =>
+        entry && entry.firstAttempt === undefined ? queue.put({ ...entry, firstAttempt: now }) : undefined));
+    }
+    return expired;
+  }
+  const [expired] = await Promise.all([record(), tx.done]);
+  return expired;
 }
 
 /**

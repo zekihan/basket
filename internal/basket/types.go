@@ -159,6 +159,7 @@ type ItemFields struct {
 type Op struct {
 	OpID       string           `json:"op_id"`
 	Type       string           `json:"type"`
+	TargetOpID Optional[string] `json:"target_op_id,omitzero"`
 	ID         string           `json:"id,omitempty"`
 	Fields     ItemFields       `json:"fields,omitzero"`
 	PurchaseID string           `json:"purchase_id,omitempty"`

@@ -10,7 +10,9 @@ import (
 	"github.com/zekihan/basket/internal/store"
 )
 
+//nolint:tagliatelle // Stored changes use the operation's wire field name.
 type changeBody struct {
+	OpID      string           `json:"op_id,omitempty"`
 	Item      itemChange       `json:"item"`
 	Purchases []purchaseChange `json:"purchases"`
 }
@@ -146,7 +148,14 @@ func (current state) savePurchases(
 	return result, nil
 }
 
-func (current state) undo(ctx context.Context, actor string) (mutationResult, error) {
+func (current state) undo(ctx context.Context, actor string, op *Op) (mutationResult, error) {
+	if op.TargetOpID.Set {
+		err := validateID("target_op_id", op.TargetOpID.Value)
+		if err != nil {
+			return mutationResult{}, err
+		}
+	}
+
 	previous, err := current.tx.LatestChange(ctx, actor, current.now)
 	if err != nil {
 		return mutationResult{}, fmt.Errorf("read latest change: %w", err)
@@ -163,12 +172,20 @@ func (current state) undo(ctx context.Context, actor string) (mutationResult, er
 		return mutationResult{}, fmt.Errorf("decode change log: %w", err)
 	}
 
+	if op.TargetOpID.Set && change.OpID != op.TargetOpID.Value {
+		return mutationResult{}, &OpError{
+			Code:    CodeConflict,
+			Message: "Cannot undo this edit because it is not the latest saved change.",
+		}
+	}
+
 	actual, err := current.checkUndo(ctx, change)
 	if err != nil {
 		return mutationResult{}, err
 	}
 
 	reverse := changeBody{
+		OpID:      op.OpID,
 		Item:      itemChange{Before: actual, After: change.Item.Before},
 		Purchases: make([]purchaseChange, 0, len(change.Purchases)),
 	}

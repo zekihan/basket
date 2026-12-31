@@ -81,7 +81,7 @@ export type Op =
   | { op_id: string; type: "reopen_item"; id: string }
   | { op_id: string; type: "archive_item"; id: string }
   | { op_id: string; type: "delete_purchase"; purchase_id: string }
-  | { op_id: string; type: "undo" }
+  | { op_id: string; type: "undo"; target_op_id?: string }
   | { op_id: string; type: "set_time_zone"; time_zone: string };
 
 export type OpType = Op["type"];
